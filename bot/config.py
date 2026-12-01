@@ -25,7 +25,7 @@ MODELS = ("sol", "opus", "gemini")
 # ---- Research sources -----------------------------------------------------------
 # AskNews runs in live modes until its credit is gone. Test runs (probe, test_questions,
 # dry_run) skip it unless ASKNEWS_IN_TESTS is True: flip it only for the final pre-live test.
-ASKNEWS_IN_TESTS = True
+ASKNEWS_IN_TESTS = False
 
 
 def use_asknews() -> bool:

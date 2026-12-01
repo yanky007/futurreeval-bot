@@ -136,7 +136,7 @@ def test_asknews_switch(monkeypatch):
     with pytest.raises(dossiers.SourceDisabled):
         asyncio.run(dossiers.dossier_asknews(None))
     monkeypatch.setenv("USE_ASKNEWS", "true")
-    assert cfg.use_asknews() and cfg.ASKNEWS_IN_TESTS is False
+    assert cfg.use_asknews()  # (ASKNEWS_IN_TESTS may be flipped for the final pre-live test)
 
 
 # ---- numeric aggregation: pooled tails + averaged quantiles ----
