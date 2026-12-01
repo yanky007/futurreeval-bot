@@ -51,6 +51,7 @@ from bot.log_store import write_question_log, write_run_log
 from bot.postprocess import (
     canonicalize_options,
     clip,
+    hybrid_quantile_average,
     logodds_mean,
     parse_stated_probabilities,
     pin_percentiles,
@@ -807,7 +808,7 @@ class FallTemplateBot2026(ForecastBot):
 class ThreeByThreeBot(FallTemplateBot2026):
     """3 research dossiers x 3 forecasting models = 9 forecasts per question.
     A failed dossier drops its row (6 or 3 forecasts). Aggregation: binary = mean of log-odds,
-    then clipped; MC = mean (framework); numeric/date = see _aggregate_predictions."""
+    then clipped; MC = mean (framework); numeric/date = pooled tails + averaged quantiles."""
 
     _max_concurrent_questions = 3
     _concurrency_limiter = asyncio.Semaphore(_max_concurrent_questions)
@@ -918,6 +919,11 @@ class ThreeByThreeBot(FallTemplateBot2026):
             ok_models = {m["model"] for m in self.members.get(question.id_of_post, []) if m["ok"]}
             bounds = cfg.FINAL_CLIP if len(ok_models) >= 2 else cfg.FINAL_CLIP_ONE_MODEL
             return clip(agg, bounds)
+        if isinstance(question, (NumericQuestion, DateQuestion)):
+            try:
+                return hybrid_quantile_average(predictions, question, cfg.LOGODDS_CELL_BOUNDS)
+            except Exception as e:  # never lose a forecast to the aggregator: fall back to the median CDF
+                logger.warning(f"{question.page_url}: hybrid aggregation failed ({e}); using median CDF")
         return await super()._aggregate_predictions(predictions, question)
 
 
@@ -944,6 +950,8 @@ if __name__ == "__main__":
     if args.question_id is not None and run_mode not in ("test_questions", "dry_run"):
         parser.error("--question-id is only supported for testing-area modes")
 
+    if run_mode in ("test_questions", "dry_run"):  # test runs: AskNews only if switched on
+        os.environ.setdefault("USE_ASKNEWS", str(cfg.ASKNEWS_IN_TESTS).lower())
     check_environment(strict=True)
     publish_to_metaculus = run_mode != "dry_run"
     print_startup_banner(run_mode, will_publish=publish_to_metaculus)

@@ -23,11 +23,18 @@ MODELS = ("sol", "opus", "gemini")
 # A dossier that fails drops its whole row (3 cells): 3x3 -> 2x3 -> 1x3. No rerouting.
 
 # ---- Research sources -----------------------------------------------------------
-# AskNews runs until its credit is gone. Test runs set USE_ASKNEWS=false (except the final one).
-USE_ASKNEWS = os.getenv("USE_ASKNEWS", "true").strip().lower() != "false"
+# AskNews runs in live modes until its credit is gone. Test runs (probe, test_questions,
+# dry_run) skip it unless ASKNEWS_IN_TESTS is True: flip it only for the final pre-live test.
+ASKNEWS_IN_TESTS = False
+
+
+def use_asknews() -> bool:
+    """Read at call time. USE_ASKNEWS=false switches AskNews off; test modes set it."""
+    return os.getenv("USE_ASKNEWS", "true").strip().lower() != "false"
 ASKNEWS_ARTICLES = 6               # "latest news" search only (the archive search was dropped)
-# Pages that show community forecasts. Gemini filters them at search time; OpenAI's native
-# search can't, so dossier A relies on the prompt instruction, and every hit is logged.
+# Pages that show community forecasts. Neither search engine can filter them (OpenAI native
+# ignores exclude_domains; Gemini's Developer API rejects it), so both dossiers rely on the
+# prompt instruction, and every hit is flagged in the log.
 EXCLUDED_DOMAINS = ["metaculus.com"]
 MARKET_DOMAINS = ["polymarket.com", "kalshi.com", "manifold.markets", "predictit.org"]
 

@@ -2,7 +2,7 @@
 A = Sol with OpenAI native web search (via OpenRouter)
 B = Gemini with Google Search grounding + URL context (direct, uses your Google credits)
 C = AskNews articles + fetched resolution-source page, summarized by Gemini
-    (skipped when USE_ASKNEWS is false; fails, and its row is dropped, once the credit runs out)
+    (skipped in test runs unless ASKNEWS_IN_TESTS; fails, and its row is dropped, once the credit runs out)
 """
 import asyncio
 import os
@@ -81,7 +81,8 @@ async def dossier_gemini(q: MetaculusQuestion) -> str:
         contents=research_prompt(q),
         config=types.GenerateContentConfig(
             tools=[
-                types.Tool(google_search=types.GoogleSearch(exclude_domains=cfg.EXCLUDED_DOMAINS)),
+                # No domain filter: exclude_domains is Vertex-only and the Developer API rejects it.
+                types.Tool(google_search=types.GoogleSearch()),
                 types.Tool(url_context=types.UrlContext()),
             ],
             thinking_config=types.ThinkingConfig(thinking_level=cfg.GEMINI_RESEARCH_THINKING),
@@ -127,7 +128,7 @@ async def _latest_news(query: str) -> str:
 
 
 async def dossier_asknews(q: MetaculusQuestion) -> str:
-    if not cfg.USE_ASKNEWS:
+    if not cfg.use_asknews():
         raise SourceDisabled("AskNews disabled (USE_ASKNEWS=false)")
     news = await _latest_news(q.question_text)
     urls = URL_RE.findall(f"{q.resolution_criteria or ''} {q.fine_print or ''}")[:2]

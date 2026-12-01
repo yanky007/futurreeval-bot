@@ -2,6 +2,7 @@
     (run it from GitHub: Actions > Test Bot > probe)
 Every line should say OK. Fix model IDs / parameters in bot/config.py until they do."""
 import asyncio
+import os
 import sys
 import time
 from pathlib import Path
@@ -13,6 +14,8 @@ dotenv.load_dotenv()
 from forecasting_tools import ApiFilter, GeneralLlm, MetaculusClient  # noqa: E402
 
 from bot import config as cfg  # noqa: E402
+
+os.environ.setdefault("USE_ASKNEWS", str(cfg.ASKNEWS_IN_TESTS).lower())  # probe = test run
 from bot.dossiers import SOURCES, SourceDisabled  # noqa: E402
 
 

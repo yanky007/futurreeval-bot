@@ -127,3 +127,62 @@ def test_pinned_cdf_matches_stated_probabilities():
         return cdf[i].percentile
     assert cdf_at(today) < 0.015  # only Metaculus's minimum slope is left in the past
     assert abs(cdf[-1].percentile - 0.12) < 0.015
+
+
+def test_asknews_switch(monkeypatch):
+    import asyncio
+    from bot import dossiers
+    monkeypatch.setenv("USE_ASKNEWS", "false")
+    with pytest.raises(dossiers.SourceDisabled):
+        asyncio.run(dossiers.dossier_asknews(None))
+    monkeypatch.setenv("USE_ASKNEWS", "true")
+    assert cfg.use_asknews() and cfg.ASKNEWS_IN_TESTS is False
+
+
+# ---- numeric aggregation: pooled tails + averaged quantiles ----
+def _numq(open_upper=True):
+    from forecasting_tools import NumericQuestion
+    return NumericQuestion(question_text="How many?", id_of_post=9, id_of_question=9,
+                           page_url="https://www.metaculus.com/questions/9", resolution_criteria="Count.",
+                           lower_bound=0.0, upper_bound=100.0, open_lower_bound=False,
+                           open_upper_bound=open_upper, unit_of_measure="units")
+
+
+def _dist(q, pts):
+    from forecasting_tools import NumericDistribution, Percentile
+    return NumericDistribution.from_question([Percentile(percentile=p, value=v) for p, v in pts], q)
+
+
+def _cdf_at(d, x):
+    return d._get_cdf_at(d._nominal_location_to_cdf_location(x))
+
+
+def test_hybrid_identical_members_reproduce_member():
+    from bot.postprocess import hybrid_quantile_average
+    q = _numq()
+    m = _dist(q, [(0.1, 20), (0.5, 40), (0.9, 70), (0.95, 100)])  # 5% above the open upper bound
+    agg = hybrid_quantile_average([m, m, m], q, cfg.LOGODDS_CELL_BOUNDS)
+    for x in (20, 40, 70, 100):
+        assert _cdf_at(agg, x) == pytest.approx(_cdf_at(m, x), abs=0.01)
+
+
+def test_hybrid_pools_tail_mass_instead_of_taking_the_extreme():
+    from bot.postprocess import hybrid_quantile_average
+    q = _numq()
+    above = [0.80, 0.88, 0.90]  # P(above upper bound): the martial-law shape
+    ms = [_dist(q, [(0.01, 30), ((1 - a) / 2, 60), (1 - a, 100)]) for a in above]
+    agg = hybrid_quantile_average(ms, q, cfg.LOGODDS_CELL_BOUNDS)
+    in_range = _cdf_at(agg, 100)
+    assert in_range == pytest.approx(1 - logodds_mean(above, cfg.LOGODDS_CELL_BOUNDS), abs=0.005)
+    assert 0.10 < in_range < 0.20  # not 0.20 (the most in-range member), not 0.10
+
+
+def test_hybrid_averages_locations():
+    from bot.postprocess import hybrid_quantile_average
+    q = _numq(open_upper=False)
+    lo = _dist(q, [(0.1, 10), (0.5, 20), (0.9, 30)])
+    hi = _dist(q, [(0.1, 50), (0.5, 60), (0.9, 70)])
+    agg = hybrid_quantile_average([lo, hi], q, cfg.LOGODDS_CELL_BOUNDS)
+    assert _cdf_at(agg, 40) == pytest.approx(0.5, abs=0.02)  # median of the average = 40
+    # A mixture (mean CDF) would put ~0 mass between 30 and 50; quantile averaging keeps one peak.
+    assert _cdf_at(agg, 45) - _cdf_at(agg, 35) > 0.3
