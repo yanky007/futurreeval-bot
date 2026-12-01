@@ -1,11 +1,13 @@
 """Every tunable lives here. Verify model IDs with scripts/probe_models.py before going live."""
+import os
+
 from forecasting_tools import GeneralLlm
 from bot.request_pacing import PacedLlm
 
 # ---- Models -------------------------------------------------------------------
 # Sol and Opus go through OpenRouter (one key, proven request format).
 # Gemini goes direct to Google so your Google AI Pro credits pay for it.
-SOL = "openrouter/openai/gpt-6.1-sol"
+SOL = "openrouter/openai/gpt-6.2-sol"
 OPUS = "openrouter/anthropic/claude-opus-5.5"
 GEMINI_MODEL = "gemini-4-hydrogen"               # name for the google-genai SDK
 GEMINI_LITELLM = f"gemini/{GEMINI_MODEL}"         # name for litellm (reads GEMINI_API_KEY)
@@ -18,6 +20,16 @@ GEMINI_RESEARCH_THINKING = "low"   # Gemini thinking level while searching
 # ---- Grid ---------------------------------------------------------------------
 DOSSIERS = ("A", "B", "C")         # A = Sol web search, B = Gemini grounded, C = AskNews + resolution page
 MODELS = ("sol", "opus", "gemini")
+# A dossier that fails drops its whole row (3 cells): 3x3 -> 2x3 -> 1x3. No rerouting.
+
+# ---- Research sources -----------------------------------------------------------
+# AskNews runs until its credit is gone. Test runs set USE_ASKNEWS=false (except the final one).
+USE_ASKNEWS = os.getenv("USE_ASKNEWS", "true").strip().lower() != "false"
+ASKNEWS_ARTICLES = 6               # "latest news" search only (the archive search was dropped)
+# Pages that show community forecasts. Gemini filters them at search time; OpenAI's native
+# search can't, so dossier A relies on the prompt instruction, and every hit is logged.
+EXCLUDED_DOMAINS = ["metaculus.com"]
+MARKET_DOMAINS = ["polymarket.com", "kalshi.com", "manifold.markets", "predictit.org"]
 
 # ---- Limits -------------------------------------------------------------------
 RESEARCH_TIMEOUT_S = 240
@@ -27,7 +39,8 @@ RAW_CHARS = 40_000                 # cap on raw AskNews + page text fed to the s
 PAGE_CHARS = 15_000                # cap per fetched resolution page
 
 # ---- Calibration --------------------------------------------------------------
-MEMBER_CLIP = (0.02, 0.98)         # each binary forecast
+# Binary: cells are kept raw (and logged raw); the aggregate is the mean of log-odds.
+LOGODDS_CELL_BOUNDS = (0.005, 0.995)  # only so 0%/100% have finite log-odds when averaging
 FINAL_CLIP = (0.02, 0.98)          # aggregate, when >= 2 model families succeeded
 FINAL_CLIP_ONE_MODEL = (0.05, 0.95)  # aggregate, when only one family succeeded
 MC_FLOOR = 0.005                   # minimum probability per multiple-choice option

@@ -42,13 +42,16 @@ from forecasting_tools import (
     structure_output,
 )
 
+from forecasting_tools.data_models.forecast_report import ResearchWithPredictions
+
 from bot import config as cfg
-from bot.cells import CURRENT_CELL, assign_cell
-from bot.dossiers import build_dossiers, combine_dossiers
+from bot.cells import CURRENT_CELL, assign_cell, grid
+from bot.dossiers import build_dossiers, combine_dossiers, source_flags
 from bot.log_store import write_question_log, write_run_log
 from bot.postprocess import (
     canonicalize_options,
     clip,
+    logodds_mean,
     parse_stated_probabilities,
     pin_percentiles,
     to_jsonable,
@@ -265,7 +268,8 @@ class FallTemplateBot2026(ForecastBot):
             num_validation_samples=self._structure_output_validation_samples,
             additional_instructions=parsing_instructions,
         )
-        decimal_pred = max(0.01, min(0.99, binary_prediction.prediction_in_decimal))
+        # Raw cell value (logged as-is); bounding/clipping happens only in aggregation.
+        decimal_pred = float(binary_prediction.prediction_in_decimal)
 
         logger.info(
             f"Forecasted URL {question.page_url} with prediction: {decimal_pred}."
@@ -802,7 +806,8 @@ class FallTemplateBot2026(ForecastBot):
 
 class ThreeByThreeBot(FallTemplateBot2026):
     """3 research dossiers x 3 forecasting models = 9 forecasts per question.
-    The framework aggregates them (binary: median, MC: mean, numeric: median CDF)."""
+    A failed dossier drops its row (6 or 3 forecasts). Aggregation: binary = mean of log-odds,
+    then clipped; MC = mean (framework); numeric/date = see _aggregate_predictions."""
 
     _max_concurrent_questions = 3
     _concurrency_limiter = asyncio.Semaphore(_max_concurrent_questions)
@@ -811,6 +816,8 @@ class ThreeByThreeBot(FallTemplateBot2026):
         super().__init__(*args, **kwargs)
         self.forecasters = cfg.build_forecasters()
         self.dossiers: dict[int, dict[str, str]] = {}
+        self.dossier_errors: dict[int, dict[str, str]] = {}
+        self.dossier_flags: dict[int, dict[str, dict]] = {}
         self.members: dict[int, list[dict]] = {}
         self.log_mode: str | None = None  # set to the run mode to log each question as it finishes
         self.logged_urls: set[str] = set()
@@ -833,6 +840,8 @@ class ThreeByThreeBot(FallTemplateBot2026):
             dossiers, errors = await build_dossiers(question)
         pid = question.id_of_post
         self.dossiers[pid] = dossiers
+        self.dossier_errors[pid] = errors
+        self.dossier_flags[pid] = {k: source_flags(v) for k, v in dossiers.items()}
         self.members.setdefault(pid, [])
         if not dossiers:
             raise RuntimeError(f"All three research dossiers failed: {errors}")
@@ -841,7 +850,29 @@ class ThreeByThreeBot(FallTemplateBot2026):
         notepad.note_entries["next_cell"] = 0
         return combine_dossiers(dossiers, errors)
 
-    # ---- route each of the 9 forecasts to its (dossier, model) cell ----
+    # ---- run one forecast per cell of the grid (9, or 6/3 if dossiers failed) ----
+    async def _research_and_make_predictions(self, question):
+        # Same as the library's version, except the number of forecasts follows the grid.
+        notepad = await self._get_notepad(question)
+        notepad.total_research_reports_attempted += 1
+        research = await self.run_research(question)
+        summary_report = await self.summarize_research(question, research)
+        n = len(grid(list(notepad.note_entries["dossiers"])))
+        tasks = [self._make_prediction(question, research) for _ in range(n)]
+        valid, errors, exception_group = await self._gather_results_and_exceptions(tasks)
+        if errors:
+            logger.warning(f"Encountered errors while predicting: {errors}")
+        if not valid:
+            assert exception_group, "Exception group should not be None"
+            self._reraise_exception_with_prepended_message(
+                exception_group, "Error while running research and predictions"
+            )
+        return ResearchWithPredictions(
+            research_report=research, summary_report=summary_report,
+            errors=errors, predictions=valid,
+        )
+
+    # ---- route each forecast to its (dossier, model) cell ----
     async def _make_prediction(self, question, research):
         if CURRENT_CELL.get() is not None:  # nested call (conditional sub-question): keep the cell
             return await super()._make_prediction(question, research)
@@ -875,22 +906,19 @@ class ThreeByThreeBot(FallTemplateBot2026):
         return super().get_llm(purpose, guarantee_type)
 
     # ---- output cleanup ----
-    async def _binary_prompt_to_forecast(self, question, prompt):
-        pred = await super()._binary_prompt_to_forecast(question, prompt)
-        return pred.model_copy(update={"prediction_value": clip(pred.prediction_value, cfg.MEMBER_CLIP)})
-
     async def _multiple_choice_prompt_to_forecast(self, question, prompt):
         pred = await super()._multiple_choice_prompt_to_forecast(question, prompt)
         fixed = canonicalize_options(pred.prediction_value, question.options, cfg.MC_FLOOR)
         return pred.model_copy(update={"prediction_value": fixed})
 
     async def _aggregate_predictions(self, predictions, question):
-        agg = await super()._aggregate_predictions(predictions, question)
         if isinstance(question, BinaryQuestion):
+            # Cells arrive raw (logged raw). Mean of log-odds, then the final clip.
+            agg = logodds_mean([float(p) for p in predictions], cfg.LOGODDS_CELL_BOUNDS)
             ok_models = {m["model"] for m in self.members.get(question.id_of_post, []) if m["ok"]}
             bounds = cfg.FINAL_CLIP if len(ok_models) >= 2 else cfg.FINAL_CLIP_ONE_MODEL
-            agg = clip(agg, bounds)
-        return agg
+            return clip(agg, bounds)
+        return await super()._aggregate_predictions(predictions, question)
 
 
 if __name__ == "__main__":

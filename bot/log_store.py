@@ -61,6 +61,8 @@ def _question_record(bot, question, mode: str, report=None, error=None) -> dict:
     # Members and dossiers are kept even when the question failed: they were paid for.
     rec["members"] = bot.members.get(pid, [])
     rec["dossiers"] = bot.dossiers.get(pid, {})
+    rec["dossier_errors"] = getattr(bot, "dossier_errors", {}).get(pid, {})  # e.g. C dropped
+    rec["dossier_flags"] = getattr(bot, "dossier_flags", {}).get(pid, {})  # metaculus.com / markets cited
     return rec
 
 

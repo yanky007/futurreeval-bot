@@ -13,7 +13,7 @@ dotenv.load_dotenv()
 from forecasting_tools import ApiFilter, GeneralLlm, MetaculusClient  # noqa: E402
 
 from bot import config as cfg  # noqa: E402
-from bot.dossiers import SOURCES  # noqa: E402
+from bot.dossiers import SOURCES, SourceDisabled  # noqa: E402
 
 
 async def probe(name, coro):
@@ -21,6 +21,9 @@ async def probe(name, coro):
     try:
         out = await coro
         print(f"OK    {name:28s} {time.time() - t:6.1f}s  {str(out)[:80]!r}")
+        return True
+    except SourceDisabled as e:
+        print(f"SKIP  {name:28s} {e}")
         return True
     except Exception as e:
         print(f"FAIL  {name:28s} {time.time() - t:6.1f}s  {type(e).__name__}: {str(e)[:200]}")

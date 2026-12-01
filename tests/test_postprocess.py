@@ -2,8 +2,8 @@ import pytest
 from forecasting_tools import PredictedOption, PredictedOptionList
 
 from bot import config as cfg
-from bot.cells import assign_cell
-from bot.postprocess import canonicalize_options, clip
+from bot.cells import assign_cell, grid
+from bot.postprocess import canonicalize_options, clip, logodds_mean
 
 
 def test_all_nine_cells_covered():
@@ -11,17 +11,28 @@ def test_all_nine_cells_covered():
     assert len(cells) == 9
 
 
-def test_failed_dossier_is_repointed_and_models_stay_balanced():
-    cells = [assign_cell(k, ["A", "C"]) for k in range(9)]
-    assert all(c.dossier in {"A", "C"} for c in cells)
-    for m in cfg.MODELS:
-        assert sum(c.model == m for c in cells) == 3
+def test_failed_dossier_drops_its_row():
+    cells = grid(["A", "B"])  # C failed or disabled
+    assert [c.label for c in cells] == ["Axsol", "Axopus", "Axgemini", "Bxsol", "Bxopus", "Bxgemini"]
+    assert [c.label for c in grid(["C", "A"])][:3] == ["Axsol", "Axopus", "Axgemini"]  # row order fixed
+    assert len(grid(["B"])) == 3
+    with pytest.raises(IndexError):
+        assign_cell(6, ["A", "B"])
 
 
 def test_clip():
-    assert clip(0.999, cfg.MEMBER_CLIP) == 0.98
-    assert clip(0.0, cfg.MEMBER_CLIP) == 0.02
-    assert clip(0.5, cfg.MEMBER_CLIP) == 0.5
+    assert clip(0.999, cfg.FINAL_CLIP) == 0.98
+    assert clip(0.0, cfg.FINAL_CLIP) == 0.02
+    assert clip(0.5, cfg.FINAL_CLIP) == 0.5
+
+
+def test_logodds_mean():
+    b = cfg.LOGODDS_CELL_BOUNDS
+    assert logodds_mean([0.3, 0.3], b) == pytest.approx(0.3)
+    assert logodds_mean([0.2, 0.8], b) == pytest.approx(0.5)  # symmetric in log-odds
+    # Geometric mean of odds: odds 1/9 and 1 -> 1/3 -> p = 0.25 (the plain mean would be 0.3).
+    assert logodds_mean([0.1, 0.5], b) == pytest.approx(0.25)
+    assert 0 < logodds_mean([0.0, 0.5], b) < 0.1  # a raw 0% stays finite via the cell bounds
 
 
 def _pol(pairs):

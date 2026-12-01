@@ -10,6 +10,16 @@ def clip(p: float, bounds: tuple[float, float]) -> float:
     return float(min(hi, max(lo, p)))
 
 
+def logodds_mean(ps: list[float], bounds: tuple[float, float]) -> float:
+    """Geometric mean of odds: average the log-odds, map back to a probability.
+    Each p is first bounded so 0 and 1 have finite log-odds."""
+    if not ps:
+        raise ValueError("No probabilities to aggregate")
+    x = np.clip(np.asarray(ps, dtype=float), *bounds)
+    z = np.mean(np.log(x) - np.log1p(-x))
+    return float(1.0 / (1.0 + np.exp(-z)))
+
+
 def _norm(s: str) -> str:
     # Case and whitespace only. Symbols like -, <, >, %, $ change meaning and are kept.
     return " ".join(s.casefold().split()).rstrip(".")

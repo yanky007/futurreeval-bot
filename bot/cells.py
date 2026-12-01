@@ -1,4 +1,4 @@
-"""The 3x3 grid: which dossier and which model each of the 9 forecasts uses."""
+"""The grid: which dossier and which model each forecast uses (3x3, or fewer rows if a dossier failed)."""
 from contextvars import ContextVar
 from dataclasses import dataclass
 
@@ -19,13 +19,15 @@ class Cell:
 CURRENT_CELL: ContextVar[Cell | None] = ContextVar("current_cell", default=None)
 
 
-def assign_cell(k: int, available_dossiers: list[str]) -> Cell:
-    """Map forecast number k (0..8) to a cell. If a dossier failed, its
-    cells are re-pointed at the dossiers that succeeded, keeping the model."""
-    if not available_dossiers:
+def grid(available_dossiers: list[str]) -> list[Cell]:
+    """The cells to run, row by row: every model on every dossier that succeeded.
+    A failed dossier drops its whole row; its cells are not rerouted to other dossiers."""
+    rows = [d for d in cfg.DOSSIERS if d in available_dossiers]
+    if not rows:
         raise ValueError("No dossiers available")
-    d_idx, m_idx = divmod(k % 9, 3)
-    dossier = cfg.DOSSIERS[d_idx]
-    if dossier not in available_dossiers:
-        dossier = available_dossiers[d_idx % len(available_dossiers)]
-    return Cell(dossier=dossier, model=cfg.MODELS[m_idx])
+    return [Cell(dossier=d, model=m) for d in rows for m in cfg.MODELS]
+
+
+def assign_cell(k: int, available_dossiers: list[str]) -> Cell:
+    """Map forecast number k (0 .. len(grid)-1) to a cell."""
+    return grid(available_dossiers)[k]

@@ -2,7 +2,10 @@
 import asyncio
 
 import main
+import pytest
+from bot import config as cfg
 from bot.log_store import write_run_log
+from bot.postprocess import logodds_mean
 from forecasting_tools import BinaryPrediction, BinaryQuestion
 
 
@@ -50,8 +53,9 @@ def test_nine_cells_run_and_aggregate(monkeypatch):
     members = bot.members[123]
     assert len(members) == 9 and all(m["ok"] for m in members)
     assert {m["cell"] for m in members} == {f"{d}x{m}" for d in "ABC" for m in ("sol", "opus", "gemini")}
-    assert max(m["value"] for m in members) == 0.98  # member clip applied to the 99.9%
-    assert report.prediction == 0.4  # median of 3x0.30, 3x0.40, 3x0.98
+    assert max(m["value"] for m in members) == pytest.approx(0.999)  # cells are logged raw
+    expected = logodds_mean([0.3] * 3 + [0.4] * 3 + [0.999] * 3, cfg.LOGODDS_CELL_BOUNDS)
+    assert report.prediction == pytest.approx(expected)  # mean of log-odds, inside the final clip
 
 
 def test_one_family_failing_still_submits(monkeypatch):
@@ -63,7 +67,7 @@ def test_one_family_failing_still_submits(monkeypatch):
     bot.forecasters["opus"] = Broken()
     report = asyncio.run(bot.forecast_questions([question()]))[0]
     assert sum(m["ok"] for m in bot.members[123]) == 6
-    assert report.prediction == 0.4  # median of 3x0.30, 3x0.50
+    assert report.prediction == pytest.approx(logodds_mean([0.3] * 3 + [0.5] * 3, cfg.LOGODDS_CELL_BOUNDS))
 
 
 def test_log_written(monkeypatch, tmp_path):
@@ -75,7 +79,26 @@ def test_log_written(monkeypatch, tmp_path):
     write_run_log(bot, reports, "dry_run")
     files = list((tmp_path / "logs").rglob("*.json"))
     rec = json.loads(files[0].read_text())
-    assert rec["forecast"] == 0.4 and len(rec["members"]) == 9 and set(rec["dossiers"]) == {"A", "B", "C"}
+    assert rec["forecast"] == pytest.approx(logodds_mean([0.3] * 3 + [0.4] * 3 + [0.5] * 3, (0.005, 0.995)))
+    assert len(rec["members"]) == 9 and set(rec["dossiers"]) == {"A", "B", "C"}
+
+
+def test_failed_dossier_c_runs_six_cells(monkeypatch, tmp_path):
+    import json
+
+    async def no_c(q):
+        return {"A": "dossier A cites polymarket.com", "B": "dossier B"}, {"C": "SourceDisabled: AskNews disabled"}
+
+    bot = make_bot(monkeypatch, {"sol": 30, "opus": 40, "gemini": 50})
+    monkeypatch.setattr(main, "build_dossiers", no_c)
+    bot.log_mode = "dry_run"
+    monkeypatch.chdir(tmp_path)
+    report = asyncio.run(bot.forecast_questions([question()]))[0]
+    members = bot.members[123]
+    assert [m["cell"] for m in members] == ["Axsol", "Axopus", "Axgemini", "Bxsol", "Bxopus", "Bxgemini"]
+    assert not report.errors  # dropping a row is not an error
+    rec = json.loads(next((tmp_path / "logs").rglob("123_*.json")).read_text())
+    assert "C" in rec["dossier_errors"] and rec["dossier_flags"]["A"]["markets"] == ["polymarket.com"]
 
 
 # ---- date question: prompt asks for the stated probabilities, and the CDF is pinned to them ----
@@ -169,7 +192,8 @@ def test_each_question_logged_when_it_finishes(monkeypatch, tmp_path):
     # No end-of-run write_run_log call: both files must already exist.
     ok = json.loads(next((tmp_path / "logs").rglob("123_*.json")).read_text())
     failed = json.loads(next((tmp_path / "logs").rglob("124_*.json")).read_text())
-    assert ok["forecast"] == 0.4 and len(ok["members"]) == 9
+    assert ok["forecast"] == pytest.approx(logodds_mean([0.3] * 3 + [0.4] * 3 + [0.5] * 3, (0.005, 0.995)))
+    assert len(ok["members"]) == 9
     assert "error" in failed and "forecast" not in failed
     assert len(failed["members"]) == 9 and not any(m["ok"] for m in failed["members"])
     assert set(failed["dossiers"]) == {"A", "B", "C"}  # paid-for research kept

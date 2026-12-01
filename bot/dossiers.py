@@ -2,6 +2,7 @@
 A = Sol with OpenAI native web search (via OpenRouter)
 B = Gemini with Google Search grounding + URL context (direct, uses your Google credits)
 C = AskNews articles + fetched resolution-source page, summarized by Gemini
+    (skipped when USE_ASKNEWS is false; fails, and its row is dropped, once the credit runs out)
 """
 import asyncio
 import os
@@ -9,6 +10,7 @@ import re
 from datetime import datetime, timezone
 
 import requests
+from asknews_sdk import AsyncAskNewsSDK
 from forecasting_tools import AskNewsSearcher, GeneralLlm, MetaculusQuestion, clean_indents
 from google import genai
 from google.genai import types
@@ -24,6 +26,8 @@ def research_prompt(q: MetaculusQuestion) -> str:
         f"""
         You are a research assistant for a professional forecaster. Today is {today} (UTC).
         Do NOT give a probability or a forecast. Gather and organize evidence only.
+        Do NOT use or cite metaculus.com: its pages show community forecasts, which must not
+        reach the forecaster. Prediction markets (Polymarket, Kalshi, etc.) are allowed.
 
         Question: {q.question_text}
         Resolution criteria: {q.resolution_criteria}
@@ -50,7 +54,10 @@ async def dossier_sol(q: MetaculusQuestion) -> str:
         temperature=None,
         timeout=cfg.RESEARCH_TIMEOUT_S,
         allowed_tries=1,
-        plugins=[{"id": "web", "engine": "native", "max_results": 10}],
+        # exclude_domains is ignored by OpenAI's native engine (per OpenRouter docs); kept in
+        # case that changes. The prompt instruction and the log flag are the real guard here.
+        plugins=[{"id": "web", "engine": "native", "max_results": 10,
+                  "exclude_domains": cfg.EXCLUDED_DOMAINS}],
         web_search_options={"search_context_size": "medium"},
         reasoning={"effort": cfg.RESEARCH_EFFORT},
     )
@@ -74,7 +81,7 @@ async def dossier_gemini(q: MetaculusQuestion) -> str:
         contents=research_prompt(q),
         config=types.GenerateContentConfig(
             tools=[
-                types.Tool(google_search=types.GoogleSearch()),
+                types.Tool(google_search=types.GoogleSearch(exclude_domains=cfg.EXCLUDED_DOMAINS)),
                 types.Tool(url_context=types.UrlContext()),
             ],
             thinking_config=types.ThinkingConfig(thinking_level=cfg.GEMINI_RESEARCH_THINKING),
@@ -101,8 +108,28 @@ def _fetch_page(url: str) -> str:
     return r.text[: cfg.PAGE_CHARS]
 
 
+class SourceDisabled(RuntimeError):
+    """A research source switched off by configuration (not a failure)."""
+
+
+async def _latest_news(query: str) -> str:
+    """AskNews 'latest news' search only (the library also runs a 10-article archive search;
+    dropped to stretch the credit). Formatting reuses the library's."""
+    s = AskNewsSearcher()  # reads and validates the credentials
+    async with AsyncAskNewsSDK(client_id=s.client_id, client_secret=s.client_secret,
+                               api_key=s.api_key, scopes={"news"}) as ask:
+        resp = await ask.news.search_news(query=query, n_articles=cfg.ASKNEWS_ARTICLES,
+                                          return_type="both", strategy="latest news")
+    articles = resp.as_dicts
+    if not articles:
+        return "No articles were found.\n"
+    return "Here are the relevant news articles:\n\n" + s._format_articles(articles)
+
+
 async def dossier_asknews(q: MetaculusQuestion) -> str:
-    news = await AskNewsSearcher().get_formatted_news_async(q.question_text)
+    if not cfg.USE_ASKNEWS:
+        raise SourceDisabled("AskNews disabled (USE_ASKNEWS=false)")
+    news = await _latest_news(q.question_text)
     urls = URL_RE.findall(f"{q.resolution_criteria or ''} {q.fine_print or ''}")[:2]
     pages = []
     for u in urls:
@@ -147,6 +174,15 @@ async def build_dossiers(q: MetaculusQuestion) -> tuple[dict[str, str], dict[str
         else:
             dossiers[k] = str(res)[: cfg.DOSSIER_CHARS]
     return dossiers, errors
+
+
+def source_flags(text: str) -> dict[str, list[str]]:
+    """Which excluded (community-forecast) and prediction-market domains a dossier mentions."""
+    low = (text or "").lower()
+    return {
+        "excluded": [d for d in cfg.EXCLUDED_DOMAINS if d in low],
+        "markets": [d for d in cfg.MARKET_DOMAINS if d in low],
+    }
 
 
 def combine_dossiers(dossiers: dict[str, str], errors: dict[str, str]) -> str:
