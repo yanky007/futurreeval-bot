@@ -938,7 +938,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--mode",
         type=str,
-        choices=["tournament", "minibench", "test_questions", "dry_run", "metaculus_cup"],
+        choices=["tournament", "minibench", "test_questions", "dry_run", "metaculus_cup", "rerun"],
         default="tournament",
         help="What to forecast on (default: tournament)",
     )
@@ -946,15 +946,23 @@ if __name__ == "__main__":
         "--question-id", type=int,
         help="Testing-area post ID for a single-question smoke test (optional)",
     )
+    parser.add_argument(
+        "--question-ids", type=str, default="",
+        help="rerun mode: comma-separated post IDs to forecast again, never posted",
+    )
     args = parser.parse_args()
     run_mode: str = args.mode
+    if run_mode == "rerun" and not args.question_ids.strip():
+        parser.error("rerun needs --question-ids")
     if args.question_id is not None and run_mode not in ("test_questions", "dry_run"):
         parser.error("--question-id is only supported for testing-area modes")
 
     if run_mode in ("test_questions", "dry_run"):  # test runs: AskNews only if switched on
         os.environ.setdefault("USE_ASKNEWS", str(cfg.ASKNEWS_IN_TESTS).lower())
+    if run_mode == "rerun":  # a comparison run: all three dossiers, as in the tournament
+        os.environ["USE_ASKNEWS"] = "true"
     check_environment(strict=True)
-    publish_to_metaculus = run_mode != "dry_run"
+    publish_to_metaculus = run_mode not in ("dry_run", "rerun")
     print_startup_banner(run_mode, will_publish=publish_to_metaculus)
 
     # Configure the bot. The `llms=` block below is commented out to use
@@ -978,6 +986,8 @@ if __name__ == "__main__":
         },
     )
     template_bot.log_mode = run_mode  # write each question's log as soon as it finishes
+    if run_mode == "rerun":  # e.g. "rerun@rerun-old": tells the two bots' logs apart
+        template_bot.log_mode = f"rerun@{os.getenv('GITHUB_REF_NAME', 'local')}"
 
     # Per-mode tournament URL shown in the summary banner footer. These
     # piggyback on the forecasting_tools SDK constants and need updating
@@ -1027,6 +1037,24 @@ if __name__ == "__main__":
             template_bot.forecast_on_tournament(
                 client.CURRENT_METACULUS_CUP_ID, return_exceptions=True
             )
+        )
+    elif run_mode == "rerun":
+        # Old vs new bot on questions already forecast. Posting is off (publish_to_metaculus above).
+        # Resolved questions are skipped: research would find the answer.
+        template_bot.skip_previously_forecasted_questions = False
+        ids = [int(x) for x in args.question_ids.replace(" ", "").split(",") if x]
+        if len(ids) > 12:
+            raise SystemExit(f"rerun is capped at 12 questions per run (got {len(ids)})")
+        selected = []
+        for pid in ids:
+            q = client.get_question_by_post_id(pid)
+            if getattr(q, "resolution_string", None) is not None:
+                print(f"SKIPPED {pid}: already resolved ({q.resolution_string})", flush=True)
+                continue
+            selected.append(q)
+        print(f"RERUN, NOT POSTED: {len(selected)} questions: {[q.id_of_post for q in selected]}", flush=True)
+        forecast_reports = asyncio.run(
+            template_bot.forecast_questions(selected, return_exceptions=True)
         )
     elif run_mode == "test_questions":
         # Never forecast the entire testing area as an unbounded paid batch.
