@@ -3,7 +3,6 @@ import asyncio
 import logging
 import os
 from datetime import datetime, timezone
-from typing import Literal
 
 import dotenv
 
@@ -49,15 +48,15 @@ from bot.cells import CURRENT_CELL, assign_cell, grid
 from bot.dossiers import build_dossiers, combine_dossiers, source_flags
 from bot.log_store import write_question_log, write_run_log
 from bot.postprocess import (
+    aggregate_binary,
     canonicalize_options,
-    clip,
     hybrid_quantile_average,
-    logodds_mean,
     parse_stated_probabilities,
     pin_percentiles,
     to_jsonable,
 )
 from bot.prompt_rules import forecast_rules
+from bot.sources import nest_headings
 from bot.test_selection import select_test_question
 
 dotenv.load_dotenv()
@@ -816,7 +815,8 @@ class ThreeByThreeBot(FallTemplateBot2026):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.forecasters = cfg.build_forecasters()
-        self.dossiers: dict[int, dict[str, str]] = {}
+        self.dossiers: dict[int, dict[str, str]] = {}  # what the forecasters read
+        self.dossier_details: dict[int, dict] = {}  # Dossier objects: raw text, sources, prose length
         self.dossier_errors: dict[int, dict[str, str]] = {}
         self.dossier_flags: dict[int, dict[str, dict]] = {}
         self.members: dict[int, list[dict]] = {}
@@ -838,18 +838,20 @@ class ThreeByThreeBot(FallTemplateBot2026):
     # ---- research: build all three dossiers once per question ----
     async def run_research(self, question: MetaculusQuestion) -> str:
         async with self._concurrency_limiter:
-            dossiers, errors = await build_dossiers(question)
+            details, errors = await build_dossiers(question)
         pid = question.id_of_post
+        dossiers = {k: d.for_forecasters() for k, d in details.items()}  # [n] markers, no URLs
         self.dossiers[pid] = dossiers
+        self.dossier_details[pid] = details
         self.dossier_errors[pid] = errors
-        self.dossier_flags[pid] = {k: source_flags(v) for k, v in dossiers.items()}
+        self.dossier_flags[pid] = {k: source_flags(d.raw) for k, d in details.items()}  # raw keeps the URLs
         self.members.setdefault(pid, [])
         if not dossiers:
             raise RuntimeError(f"All three research dossiers failed: {errors}")
         notepad = await self._get_notepad(question)
         notepad.note_entries["dossiers"] = dossiers
         notepad.note_entries["next_cell"] = 0
-        return combine_dossiers(dossiers, errors)
+        return combine_dossiers({k: d.for_comment() for k, d in details.items()}, errors)  # full URLs
 
     # ---- run one forecast per cell of the grid (9, or 6/3 if dossiers failed) ----
     async def _research_and_make_predictions(self, question):
@@ -888,7 +890,8 @@ class ThreeByThreeBot(FallTemplateBot2026):
         try:
             pred = await super()._make_prediction(question, dossiers[cell.dossier])
             record.update(ok=True, value=to_jsonable(pred.prediction_value), reasoning=pred.reasoning)
-            return pred.model_copy(update={"reasoning": f"[cell {cell.label}]\n{pred.reasoning}"})
+            # The comment gets nested headings (repo TODO #1); the log above keeps the raw text.
+            return pred.model_copy(update={"reasoning": f"[cell {cell.label}]\n{nest_headings(pred.reasoning, 3)}"})
         except Exception as e:
             record["error"] = f"{type(e).__name__}: {e}"[:500]
             raise
@@ -915,10 +918,8 @@ class ThreeByThreeBot(FallTemplateBot2026):
     async def _aggregate_predictions(self, predictions, question):
         if isinstance(question, BinaryQuestion):
             # Cells arrive raw (logged raw). Mean of log-odds, then the final clip.
-            agg = logodds_mean([float(p) for p in predictions], cfg.LOGODDS_CELL_BOUNDS)
             ok_models = {m["model"] for m in self.members.get(question.id_of_post, []) if m["ok"]}
-            bounds = cfg.FINAL_CLIP if len(ok_models) >= 2 else cfg.FINAL_CLIP_ONE_MODEL
-            return clip(agg, bounds)
+            return aggregate_binary([float(p) for p in predictions], len(ok_models))
         if isinstance(question, (NumericQuestion, DateQuestion)):
             try:
                 return hybrid_quantile_average(predictions, question, cfg.LOGODDS_CELL_BOUNDS)

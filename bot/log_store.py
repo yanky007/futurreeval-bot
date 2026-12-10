@@ -40,14 +40,24 @@ def submitted_forecast(report: ForecastReport):
     return to_jsonable(pred)
 
 
+def question_meta(question) -> dict:
+    """Everything needed to replay this question offline (scripts/replay.py) without the API."""
+    keys = ("resolution_criteria", "fine_print", "background_info", "scheduled_resolution_time",
+            "published_time", "upper_bound", "lower_bound", "open_upper_bound", "open_lower_bound",
+            "cdf_size", "zero_point", "unit_of_measure", "options")
+    return {k: to_jsonable(getattr(question, k)) for k in keys if getattr(question, k, None) is not None}
+
+
 def _question_record(bot, question, mode: str, report=None, error=None) -> dict:
     pid = question.id_of_post
     rec = {
         "mode": mode, "run_id": _run_id(), "logged_at": datetime.now(timezone.utc).isoformat(),
+        "commit": os.getenv("GITHUB_SHA", "local"),
         "post_id": pid, "url": question.page_url,
         "type": type(question).__name__,
         "question": question.question_text,
         "close_time": str(question.close_time),
+        "question_meta": question_meta(question),
     }
     if report is not None:
         rec.update({
@@ -63,6 +73,11 @@ def _question_record(bot, question, mode: str, report=None, error=None) -> dict:
     rec["dossiers"] = bot.dossiers.get(pid, {})
     rec["dossier_errors"] = getattr(bot, "dossier_errors", {}).get(pid, {})  # e.g. C dropped
     rec["dossier_flags"] = getattr(bot, "dossier_flags", {}).get(pid, {})  # metaculus.com / markets cited
+    details = getattr(bot, "dossier_details", {}).get(pid, {})
+    rec["dossiers_raw"] = {k: d.raw for k, d in details.items()}  # as the researcher wrote it, links in place
+    rec["dossier_sources"] = {k: d.sources for k, d in details.items()}  # n, url, domain, title, date
+    rec["dossier_prose_chars"] = {k: d.prose_chars for k, d in details.items()}  # before the cap
+    rec["dossier_meta"] = {k: d.meta for k, d in details.items()}  # page fetch routes, redirects resolved
     return rec
 
 

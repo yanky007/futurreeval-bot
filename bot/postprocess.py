@@ -20,6 +20,16 @@ def logodds_mean(ps: list[float], bounds: tuple[float, float]) -> float:
     return float(1.0 / (1.0 + np.exp(-z)))
 
 
+def aggregate_binary(ps: list[float], n_model_families: int) -> float:
+    """The submitted binary forecast: mean of log-odds of the raw cells, then the final clip
+    (wider when only one model family succeeded). Shared by the bot and scripts/replay.py."""
+    from bot import config as cfg
+
+    agg = logodds_mean(ps, cfg.LOGODDS_CELL_BOUNDS)
+    bounds = cfg.FINAL_CLIP if n_model_families >= 2 else cfg.FINAL_CLIP_ONE_MODEL
+    return clip(agg, bounds)
+
+
 def _norm(s: str) -> str:
     # Case and whitespace only. Symbols like -, <, >, %, $ change meaning and are kept.
     return " ".join(s.casefold().split()).rstrip(".")
@@ -131,7 +141,124 @@ def to_jsonable(value):
 
 
 # ---- numeric/date aggregation: pooled tails + quantile averaging inside the range ----
+LUMP_MIN_SPAN = 0.05      # a member stacking >= 5% of its declared percentiles at one value/bin
+LUMP_CONT_WIDTH = 1e-3    # on a continuous question, "one value" = within this much cdf location
+DISCRETE_MAX_CDF = 201    # cdf_size below this = discrete question with bins of width 1/(cdf_size-1)
+
+
+def find_lumps(dists, question=None) -> list[tuple[float, float]]:
+    """Windows in cdf location where at least one member declares a point mass: several
+    declared percentiles in one bin (discrete) or within LUMP_CONT_WIDTH (continuous), spanning
+    at least LUMP_MIN_SPAN of probability. Overlapping windows are merged."""
+    ref = dists[0]
+    cdf_size = getattr(question, "cdf_size", None) or getattr(ref, "cdf_size", None) or DISCRETE_MAX_CDF
+    discrete = (type(question).__name__ == "DiscreteQuestion" or getattr(question, "is_discrete", False)
+                or cdf_size < DISCRETE_MAX_CDF)
+    width = 1.0 / (cdf_size - 1)
+    windows = []
+    for d in dists:
+        pts = sorted((float(ref._nominal_location_to_cdf_location(x.value)), float(x.percentile))
+                     for x in d.declared_percentiles)
+        if discrete:
+            groups: dict[int, list[float]] = {}
+            for t, p in pts:
+                k = min(int(np.floor(t / width + 1e-9)), cdf_size - 2)
+                groups.setdefault(max(k, 0), []).append(p)
+            windows += [(k * width, (k + 1) * width) for k, ps in groups.items()
+                        if len(ps) >= 2 and max(ps) - min(ps) >= LUMP_MIN_SPAN]
+        else:
+            i = 0
+            while i < len(pts):
+                j = i
+                while j + 1 < len(pts) and pts[j + 1][0] - pts[i][0] <= LUMP_CONT_WIDTH:
+                    j += 1
+                if j > i and pts[j][1] - pts[i][1] >= LUMP_MIN_SPAN:
+                    mid = (pts[i][0] + pts[j][0]) / 2
+                    windows.append((max(0.0, mid - LUMP_CONT_WIDTH), min(1.0, mid + LUMP_CONT_WIDTH)))
+                i = j + 1
+    merged: list[list[float]] = []
+    for lo, hi in sorted(windows):
+        if merged and lo <= merged[-1][1] + 1e-12:
+            merged[-1][1] = max(merged[-1][1], hi)
+        else:
+            merged.append([lo, hi])
+    return [(lo, hi) for lo, hi in merged]
+
+
 def hybrid_quantile_average(dists, question, tail_bounds, n_grid: int = 2001):
+    """Aggregate member NumericDistributions (see _hybrid_core).
+
+    Point masses get the same treatment as the open-bound tails: when any member declares one
+    (find_lumps), each member's mass in that window is pooled by mean of log-odds and the rest of
+    the distribution is quantile-averaged. Quantile averaging alone shrinks a lump toward its
+    smallest member (snow question 46275: 15% submitted, ~22% pooled). With no lump the result
+    is exactly _hybrid_core's."""
+    lumps = find_lumps(dists, question)
+    if not lumps:
+        return _hybrid_core(dists, question, tail_bounds, n_grid)
+    return _hybrid_with_lumps(dists, question, tail_bounds, lumps, n_grid)
+
+
+def _hybrid_with_lumps(dists, question, tail_bounds, lumps, n_grid: int = 2001):
+    from forecasting_tools import NumericDistribution, Percentile
+
+    ref = dists[0]
+    edges = sorted({e for w in lumps for e in w})
+    t = np.unique(np.concatenate([np.linspace(0.0, 1.0, n_grid), edges]))
+    F = np.array([[d._get_cdf_at(x) for x in t] for d in dists], dtype=float)
+    F = np.clip(np.maximum.accumulate(F, axis=1), 0.0, 1.0)
+
+    a_bar = logodds_mean(list(F[:, 0]), tail_bounds) if ref.open_lower_bound else 0.0
+    b_bar = logodds_mean(list(1.0 - F[:, -1]), tail_bounds) if ref.open_upper_bound else 0.0
+    idx = [(int(np.searchsorted(t, lo)), int(np.searchsorted(t, hi))) for lo, hi in lumps]
+    lump_mass = [logodds_mean(list(F[:, j] - F[:, i]), tail_bounds) for i, j in idx]
+    total = a_bar + b_bar + sum(lump_mass)
+    if total > 0.99:
+        s = 0.99 / total
+        a_bar, b_bar, lump_mass = a_bar * s, b_bar * s, [m * s for m in lump_mass]
+    rest = 1.0 - a_bar - b_bar - sum(lump_mass)
+
+    # Each member with its lump-window increments removed: flat across the windows.
+    inside = np.zeros_like(t, dtype=bool)
+    for i, j in idx:
+        inside[i + 1: j + 1] = True
+    dF = np.diff(F, axis=1)
+    dF[:, inside[1:]] = 0.0
+    R = np.concatenate([np.zeros((len(dists), 1)), np.cumsum(dF, axis=1)], axis=1)
+    mass = R[:, -1]
+    keep = mass > 1e-6
+    if not keep.any():  # every member is all lump: the windows carry the whole range
+        rest_cdf = np.zeros_like(t)
+    else:
+        G = R[keep] / mass[keep, None]
+        G = (G + 1e-9 * t) / (1.0 + 1e-9)
+        u = np.linspace(0.0, 1.0, 4001)
+        q_bar = np.mean([np.interp(u, g, t) for g in G], axis=0)
+        rest_cdf = np.interp(t, q_bar, u)
+
+    H = a_bar + rest * rest_cdf
+    for (lo, hi), m in zip(lumps, lump_mass):
+        H = H + m * np.clip((t - lo) / max(hi - lo, 1e-12), 0.0, 1.0)
+    H = np.maximum.accumulate(H)
+
+    lo_p, hi_p = float(H[0]), float(H[-1])
+    n = int(min(99, (hi_p - lo_p) / 1e-4 - 1))
+    if n < 2:
+        raise ValueError(f"Too little in-range mass to aggregate ({hi_p - lo_p:.2e})")
+    ps = lo_p + (hi_p - lo_p) * np.arange(1, n + 1) / (n + 1)
+    Hs = H + 1e-12 * np.arange(len(H))  # strictly increasing for inversion
+    ts = np.interp(ps, Hs, t)
+    declared: list[tuple[float, float]] = []
+    if ref.open_lower_bound and a_bar > 0:
+        declared.append((a_bar, ref.lower_bound))
+    declared += [(float(p), ref._cdf_location_to_nominal_location(float(x))) for p, x in zip(ps, ts)]
+    if ref.open_upper_bound and b_bar > 0:
+        declared.append((1.0 - b_bar, ref.upper_bound))
+    percentiles = [Percentile(percentile=float(p), value=float(v)) for p, v in declared]
+    return NumericDistribution.from_question(percentiles, question)
+
+
+def _hybrid_core(dists, question, tail_bounds, n_grid: int = 2001):
     """Aggregate member NumericDistributions.
 
     1. Mass beyond each OPEN bound (each forecaster's P(below lower), P(above upper)) is

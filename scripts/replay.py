@@ -1,0 +1,76 @@
+"""Replay the aggregation step on logged member forecasts, offline and free.
+
+    uv run python scripts/replay.py "path/to/tournament logs"
+
+For each log: rebuild the members' forecasts, aggregate them with the current code, and compare
+with what was submitted. A change to aggregation should move only the questions it was meant to
+move; everything else should reproduce. Logs from before Release 1 lack question_meta, so bounds,
+open bounds and cdf_size are read off the submitted CDF (all linear-scale so far).
+"""
+import glob
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from bot import config as cfg  # noqa: E402
+from bot.postprocess import aggregate_binary, find_lumps, hybrid_quantile_average  # noqa: E402
+
+NUMERIC = {"NumericQuestion", "DiscreteQuestion"}
+
+
+def numeric_question(rec: dict) -> SimpleNamespace:
+    meta, f = rec.get("question_meta", {}), rec["forecast"]
+    return SimpleNamespace(
+        lower_bound=meta.get("lower_bound", f[0]["v"]), upper_bound=meta.get("upper_bound", f[-1]["v"]),
+        open_lower_bound=meta.get("open_lower_bound", f[0]["p"] > 0),
+        open_upper_bound=meta.get("open_upper_bound", f[-1]["p"] < 1),
+        zero_point=meta.get("zero_point"), cdf_size=meta.get("cdf_size", len(f)),
+        is_discrete=rec["type"] == "DiscreteQuestion")
+
+
+def submitted_cdf(dist) -> np.ndarray:
+    return np.array([x.percentile for x in dist.get_cdf()])
+
+
+def replay(rec: dict) -> dict | None:
+    ok = [m for m in rec.get("members", []) if m.get("ok")]
+    if not ok or "forecast" not in rec:
+        return None
+    if rec["type"] == "BinaryQuestion":
+        new = aggregate_binary([m["value"] for m in ok], len({m["model"] for m in ok}))
+        return {"old": rec["forecast"], "new": new, "diff": abs(new - rec["forecast"]), "trigger": False}
+    if rec["type"] in NUMERIC:
+        from forecasting_tools import NumericDistribution, Percentile
+        q = numeric_question(rec)
+        dists = [NumericDistribution.from_question(
+            [Percentile(percentile=x["p"], value=x["v"]) for x in m["value"]], q) for m in ok]
+        lumps = find_lumps(dists, q)
+        new = submitted_cdf(hybrid_quantile_average(dists, q, cfg.LOGODDS_CELL_BOUNDS))
+        old = np.array([x["p"] for x in rec["forecast"]])
+        k = int(np.argmax(np.abs(new - old)))
+        return {"old": old, "new": new, "diff": float(np.abs(new - old).max()), "trigger": bool(lumps),
+                "lumps": lumps, "at": rec["forecast"][k]["v"],
+                "first_bin_old": float(old[1] - old[0]), "first_bin_new": float(new[1] - new[0])}
+    return None  # multiple choice: aggregation is the library's and is unchanged
+
+
+def main(folder: str) -> None:
+    for path in sorted(glob.glob(str(Path(folder) / "**" / "*.json"), recursive=True)):
+        rec = json.loads(Path(path).read_text())
+        r = replay(rec) if "type" in rec else None
+        if r is None:
+            continue
+        flag = "TRIGGER" if r["trigger"] else ("CHANGED" if r["diff"] > 0.005 else "same")
+        line = f"{rec['post_id']:>6} {rec['type']:<17} max |dCDF| {r['diff']:.4f}  {flag}"
+        if r.get("lumps"):
+            line += (f"  lumps {[(round(a, 4), round(b, 4)) for a, b in r['lumps']]}"
+                     f"  first bin {r['first_bin_old']:.3f} -> {r['first_bin_new']:.3f}")
+        print(line)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1] if len(sys.argv) > 1 else "logs")

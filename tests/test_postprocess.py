@@ -186,3 +186,35 @@ def test_hybrid_averages_locations():
     assert _cdf_at(agg, 40) == pytest.approx(0.5, abs=0.02)  # median of the average = 40
     # A mixture (mean CDF) would put ~0 mass between 30 and 50; quantile averaging keeps one peak.
     assert _cdf_at(agg, 45) - _cdf_at(agg, 35) > 0.3
+
+
+# ---- point masses: pooled like tails, the rest quantile-averaged ----
+def _discrete_q(cdf_size=82):
+    from types import SimpleNamespace
+    return SimpleNamespace(lower_bound=-0.05, upper_bound=8.05, open_lower_bound=False,
+                           open_upper_bound=True, zero_point=None, cdf_size=cdf_size, is_discrete=True)
+
+
+def test_no_lump_means_identical_output():
+    from bot.postprocess import _hybrid_core, find_lumps, hybrid_quantile_average
+    q = _numq()
+    ms = [_dist(q, [(0.1, 10 + k), (0.5, 40 + k), (0.9, 70 + k)]) for k in (0, 5, 10)]
+    assert find_lumps(ms, q) == []
+    new = hybrid_quantile_average(ms, q, cfg.LOGODDS_CELL_BOUNDS)
+    old = _hybrid_core(ms, q, cfg.LOGODDS_CELL_BOUNDS)
+    assert [x.value for x in new.declared_percentiles] == [x.value for x in old.declared_percentiles]
+
+
+def test_lump_mass_is_pooled_not_shrunk_to_the_smallest_member():
+    from bot.postprocess import _hybrid_core, hybrid_quantile_average
+    q = _discrete_q()
+    zeros = [0.40, 0.20, 0.10]  # P(no snow) per member, declared as stacked percentiles at 0
+    ms = [_dist(q, [(0.01, 0.0), (z - 0.01, 0.02), (0.6, 2.0), (0.85, 6.0)]) for z in zeros]
+
+    def zero_bin(d):
+        cdf = [x.percentile for x in d.get_cdf()]
+        return cdf[1] - cdf[0]
+
+    pooled = logodds_mean(zeros, cfg.LOGODDS_CELL_BOUNDS)
+    assert zero_bin(hybrid_quantile_average(ms, q, cfg.LOGODDS_CELL_BOUNDS)) == pytest.approx(pooled, abs=0.02)
+    assert zero_bin(_hybrid_core(ms, q, cfg.LOGODDS_CELL_BOUNDS)) < pooled - 0.03  # the old shrinkage

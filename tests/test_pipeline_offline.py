@@ -4,6 +4,7 @@ import asyncio
 import main
 import pytest
 from bot import config as cfg
+from bot.dossiers import finish_dossier
 from bot.log_store import write_run_log
 from bot.postprocess import logodds_mean
 from forecasting_tools import BinaryPrediction, BinaryQuestion
@@ -24,8 +25,12 @@ async def fake_structure_output(text, output_type, **kwargs):
     return BinaryPrediction(prediction_in_decimal=p)
 
 
+def _d(text):
+    return finish_dossier(text)
+
+
 async def fake_dossiers(q):
-    return {"A": "dossier A", "B": "dossier B", "C": "dossier C"}, {}
+    return {"A": _d("dossier A"), "B": _d("dossier B"), "C": _d("dossier C")}, {}
 
 
 def make_bot(monkeypatch, probs):
@@ -81,13 +86,17 @@ def test_log_written(monkeypatch, tmp_path):
     rec = json.loads(files[0].read_text())
     assert rec["forecast"] == pytest.approx(logodds_mean([0.3] * 3 + [0.4] * 3 + [0.5] * 3, (0.005, 0.995)))
     assert len(rec["members"]) == 9 and set(rec["dossiers"]) == {"A", "B", "C"}
+    assert rec["commit"] == "local" and rec["question_meta"]["resolution_criteria"] == "X happens."
+    assert rec["dossiers_raw"]["A"] == "dossier A" and rec["dossier_prose_chars"]["A"] == len("dossier A")
+    assert set(rec["dossier_sources"]) == {"A", "B", "C"}
 
 
 def test_failed_dossier_c_runs_six_cells(monkeypatch, tmp_path):
     import json
 
     async def no_c(q):
-        return {"A": "dossier A cites polymarket.com", "B": "dossier B"}, {"C": "SourceDisabled: AskNews disabled"}
+        return ({"A": _d("dossier A cites polymarket.com"), "B": _d("dossier B")},
+                {"C": "SourceDisabled: AskNews disabled"})
 
     bot = make_bot(monkeypatch, {"sol": 30, "opus": 40, "gemini": 50})
     monkeypatch.setattr(main, "build_dossiers", no_c)

@@ -41,7 +41,7 @@ MARKET_DOMAINS = ["polymarket.com", "kalshi.com", "manifold.markets", "predictit
 # ---- Limits -------------------------------------------------------------------
 RESEARCH_TIMEOUT_S = 240
 FORECAST_TIMEOUT_S = 360
-DOSSIER_CHARS = 12_000             # cap per dossier fed to forecasters
+DOSSIER_CHARS = 24_000             # cap on each dossier's prose (the source list is exempt)
 RAW_CHARS = 40_000                 # cap on raw AskNews + page text fed to the summarizer
 PAGE_CHARS = 15_000                # cap per fetched resolution page
 

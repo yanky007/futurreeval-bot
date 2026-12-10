@@ -7,7 +7,9 @@ C = AskNews articles + fetched resolution-source page, summarized by Gemini
 import asyncio
 import os
 import re
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from html.parser import HTMLParser
 
 import requests
 from asknews_sdk import AsyncAskNewsSDK
@@ -16,8 +18,33 @@ from google import genai
 from google.genai import types
 
 from bot import config as cfg
+from bot.sources import format_sources, nest_headings, split_sources
 
 URL_RE = re.compile(r"https?://[^\s)\]>\"'<]+")
+
+
+@dataclass
+class RawDossier:
+    """What a research route returns when it has more than text: sources its tool reported
+    outside the text, and notes for the log (e.g. how each resolution page was fetched)."""
+    text: str
+    known_sources: list[dict] = field(default_factory=list)
+    meta: dict = field(default_factory=dict)
+
+
+@dataclass
+class Dossier:
+    raw: str             # exactly as the researcher wrote it
+    prose: str           # links replaced by [n] markers, cut at DOSSIER_CHARS
+    sources: list[dict]  # n, url, domain, title, date
+    prose_chars: int     # prose length before the cut
+    meta: dict
+
+    def for_forecasters(self) -> str:
+        return "\n\n".join(x for x in (self.prose, format_sources(self.sources, with_urls=False)) if x)
+
+    def for_comment(self) -> str:
+        return "\n\n".join(x for x in (self.prose, format_sources(self.sources, with_urls=True)) if x)
 
 
 def research_prompt(q: MetaculusQuestion) -> str:
@@ -91,29 +118,139 @@ async def dossier_gemini(q: MetaculusQuestion) -> str:
     text = resp.text or ""
     if not text.strip():
         raise RuntimeError("Gemini returned an empty dossier")
-    sources: list[str] = []
+    chunks = []
     meta = resp.candidates[0].grounding_metadata if resp.candidates else None
     for chunk in (meta.grounding_chunks or []) if meta else []:
         if chunk.web and chunk.web.uri:
-            sources.append(f"- {chunk.web.title or ''} {chunk.web.uri}")
-    if sources:
-        text += "\n\nGrounding sources:\n" + "\n".join(sources[:15])
-    return text
+            chunks.append((chunk.web.title or "", chunk.web.uri))
+    chunks = chunks[:15]
+    # Grounding links are expiring vertexaisearch redirects: follow each one now, at research time.
+    finals = await asyncio.gather(*[asyncio.to_thread(_resolve_redirect, uri) for _, uri in chunks])
+    known = [{"url": final, "title": title} for (title, _), final in zip(chunks, finals)]
+    return RawDossier(text, known_sources=known,
+                      meta={"grounding_resolved": sum(bool(f) for f in finals), "grounding_total": len(chunks)})
+
+
+def _resolve_redirect(uri: str) -> str:
+    """Final URL behind a grounding redirect, or "" if it can't be followed (the title is kept)."""
+    try:
+        with requests.get(uri, allow_redirects=True, timeout=10, stream=True,
+                          headers={"User-Agent": BROWSER_UA}) as r:
+            final = r.url
+    except Exception:  # noqa: BLE001 - a dead redirect must not cost the dossier
+        return ""
+    return "" if "vertexaisearch.cloud.google.com" in final else final
 
 
 # ---- C: AskNews + resolution page ------------------------------------------
-def _fetch_page(url: str) -> str:
-    # Jina Reader turns a page into plain text. Free without a key (rate-limited).
-    r = requests.get(f"https://r.jina.ai/{url}", timeout=30)
-    r.raise_for_status()
-    return r.text[: cfg.PAGE_CHARS]
+BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
+_BLOCK_MARKERS = ("just a moment", "performing security verification", "verify you are human",
+                  "oops, something went wrong", "enable javascript and cookies", "captcha")
+_MD_LINK_RE = re.compile(r"\[[^\]]*\]\([^)]*\)")
+
+
+def _unusable(text: str) -> bool:
+    """A block screen, an error page, or a page that is almost only navigation links."""
+    if any(m in text[:4000].lower() for m in _BLOCK_MARKERS):
+        return True
+    return len(_MD_LINK_RE.sub(" ", text).split()) < 80
+
+
+class _TextExtractor(HTMLParser):
+    """HTML to plain text with the standard library: drops scripts and styles,
+    puts table cells on one line separated by ' | '."""
+    _BLOCK = {"p", "div", "br", "li", "h1", "h2", "h3", "h4", "h5", "h6", "section", "article", "tr"}
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.out: list[str] = []
+        self._skip = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style", "noscript"):
+            self._skip += 1
+        elif tag in self._BLOCK:
+            self.out.append("\n")
+        elif tag in ("td", "th"):
+            self.out.append(" | ")
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style", "noscript"):
+            self._skip = max(0, self._skip - 1)
+
+    def handle_data(self, data):
+        if not self._skip and data.strip():
+            self.out.append(data.strip() + " ")
+
+
+def _html_to_text(html: str) -> str:
+    parser = _TextExtractor()
+    parser.feed(html)
+    lines = [" ".join(line.split()) for line in "".join(parser.out).splitlines()]
+    return "\n".join(line for line in lines if line)
+
+
+def _looks_tabular(lines: list[str]) -> bool:
+    """Many lines, most of them carrying a delimiter or a date: a table or a series."""
+    rows = [x for x in lines if x.strip()]
+    if len(rows) < 50:
+        return False
+    date = re.compile(r"\b(19|20)\d\d\b")
+    hits = sum(1 for x in rows if x.count(",") >= 2 or x.count("|") >= 2 or "\t" in x or date.search(x))
+    return hits >= 0.6 * len(rows)
+
+
+def _keep_recent(text: str, limit: int) -> str:
+    """Pages within the limit pass whole. A long table keeps its first 20 lines (the headers)
+    and as much of its end, the newest rows, as fits. Any other long page is cut as before."""
+    if len(text) <= limit:
+        return text
+    lines = text.splitlines()
+    if not _looks_tabular(lines):
+        return text[:limit]
+    head = "\n".join(lines[:20])
+    budget = limit - len(head) - 80
+    tail: list[str] = []
+    for line in reversed(lines[20:]):
+        if budget - len(line) - 1 < 0:
+            break
+        tail.append(line)
+        budget -= len(line) + 1
+    omitted = len(lines) - 20 - len(tail)
+    return f"{head}\n... ({omitted} older rows omitted) ...\n" + "\n".join(reversed(tail))
+
+
+def _fetch_page(url: str) -> tuple[str, str]:
+    """Returns (text, how): how is 'jina' or 'direct'. Raises if both routes fail.
+    Jina Reader first, exactly as before; a direct request from the runner if Jina errors
+    or returns a block screen or a page of navigation links."""
+    jina_error = None
+    try:
+        r = requests.get(f"https://r.jina.ai/{url}", timeout=30)
+        r.raise_for_status()
+        if not _unusable(r.text):
+            return _keep_recent(r.text, cfg.PAGE_CHARS), "jina"
+        jina_error = "unusable page"
+    except Exception as e:  # noqa: BLE001
+        jina_error = type(e).__name__
+    try:
+        r = requests.get(url, timeout=30, headers={"User-Agent": BROWSER_UA, "Accept": "*/*"})
+        r.raise_for_status()
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError(f"jina: {jina_error}; direct: {type(e).__name__}") from e
+    ctype = r.headers.get("Content-Type", "").lower()
+    text = _html_to_text(r.text) if "html" in ctype else r.text
+    if _unusable(text) and "html" in ctype:
+        raise RuntimeError(f"jina: {jina_error}; direct: unusable page")
+    return _keep_recent(text, cfg.PAGE_CHARS), "direct"
 
 
 class SourceDisabled(RuntimeError):
     """A research source switched off by configuration (not a failure)."""
 
 
-async def _latest_news(query: str) -> str:
+async def _latest_news(query: str) -> tuple[str, list[dict]]:
     """AskNews 'latest news' search only (the library also runs a 10-article archive search;
     dropped to stretch the credit). Formatting reuses the library's."""
     s = AskNewsSearcher()  # reads and validates the credentials
@@ -123,21 +260,27 @@ async def _latest_news(query: str) -> str:
                                           return_type="both", strategy="latest news")
     articles = resp.as_dicts
     if not articles:
-        return "No articles were found.\n"
-    return "Here are the relevant news articles:\n\n" + s._format_articles(articles)
+        return "No articles were found.\n", []
+    known = [{"url": str(a.article_url), "title": a.eng_title or "",
+              "date": a.pub_date.strftime("%Y-%m-%d") if a.pub_date else "", "enrich_only": True}
+             for a in articles]
+    return "Here are the relevant news articles:\n\n" + s._format_articles(articles), known
 
 
 async def dossier_asknews(q: MetaculusQuestion) -> str:
     if not cfg.use_asknews():
         raise SourceDisabled("AskNews disabled (USE_ASKNEWS=false)")
-    news = await _latest_news(q.question_text)
+    news, known = await _latest_news(q.question_text)
     urls = URL_RE.findall(f"{q.resolution_criteria or ''} {q.fine_print or ''}")[:2]
-    pages = []
+    pages, fetches = [], []
     for u in urls:
         try:
-            pages.append(f"### {u}\n" + await asyncio.to_thread(_fetch_page, u))
+            text, how = await asyncio.to_thread(_fetch_page, u)
+            pages.append(f"### {u}\n" + text)
+            fetches.append({"url": u, "how": how, "chars": len(text)})
         except Exception as e:  # a failed page fetch should not kill the dossier
             pages.append(f"### {u}\n(fetch failed: {type(e).__name__})")
+            fetches.append({"url": u, "how": "failed", "error": str(e)[:200]})
     raw = (
         "## News articles (AskNews)\n" + news
         + "\n\n## Resolution-source pages\n" + ("\n\n".join(pages) or "(no URL in the criteria)")
@@ -151,7 +294,7 @@ async def dossier_asknews(q: MetaculusQuestion) -> str:
         + "\n\nBuild the dossier using ONLY the material below. Do not add outside facts.\n\n"
         + raw[: cfg.RAW_CHARS]
     )
-    return await summarizer.invoke(prompt)
+    return RawDossier(await summarizer.invoke(prompt), known_sources=known, meta={"fetches": fetches})
 
 
 SOURCES = {
@@ -161,7 +304,15 @@ SOURCES = {
 }
 
 
-async def build_dossiers(q: MetaculusQuestion) -> tuple[dict[str, str], dict[str, str]]:
+def finish_dossier(res: "RawDossier | str") -> Dossier:
+    """Links out of the prose into a numbered list; the cap applies to the prose only."""
+    raw = res if isinstance(res, RawDossier) else RawDossier(str(res))
+    prose, sources = split_sources(raw.text, raw.known_sources)
+    return Dossier(raw=raw.text, prose=prose[: cfg.DOSSIER_CHARS], sources=sources,
+                   prose_chars=len(prose), meta=raw.meta)
+
+
+async def build_dossiers(q: MetaculusQuestion) -> tuple[dict[str, Dossier], dict[str, str]]:
     """Returns (dossiers that succeeded, errors for the ones that failed)."""
     keys = list(SOURCES)
     results = await asyncio.gather(
@@ -170,10 +321,11 @@ async def build_dossiers(q: MetaculusQuestion) -> tuple[dict[str, str], dict[str
     )
     dossiers, errors = {}, {}
     for k, res in zip(keys, results):
-        if isinstance(res, BaseException) or not str(res).strip():
+        text = res.text if isinstance(res, RawDossier) else str(res)
+        if isinstance(res, BaseException) or not text.strip():
             errors[k] = f"{type(res).__name__}: {res}"[:300]
         else:
-            dossiers[k] = str(res)[: cfg.DOSSIER_CHARS]
+            dossiers[k] = finish_dossier(res)
     return dossiers, errors
 
 
@@ -187,6 +339,8 @@ def source_flags(text: str) -> dict[str, list[str]]:
 
 
 def combine_dossiers(dossiers: dict[str, str], errors: dict[str, str]) -> str:
-    parts = [f"## Dossier {k}: {SOURCES[k][0]}\n{v}" for k, v in dossiers.items()]
+    """The research section of the private comment. Inner headings are nested under each
+    '## Dossier X' heading so the library's report formatter accepts them (repo TODO #1)."""
+    parts = [f"## Dossier {k}: {SOURCES[k][0]}\n{nest_headings(v, 3)}" for k, v in dossiers.items()]
     parts += [f"## Dossier {k}: FAILED ({e})" for k, e in errors.items()]
     return "\n\n".join(parts)
