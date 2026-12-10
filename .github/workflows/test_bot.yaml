@@ -4,10 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "probe = model checks; test_questions = ONE testing-area question"
+        description: "probe = model checks; test_questions = ONE testing-area question; rerun = re-forecast question_ids, never posted"
         default: probe
         type: choice
-        options: [probe, test_questions]
+        options: [probe, test_questions, rerun]
+      question_ids:
+        description: "rerun only: comma-separated post IDs (max 12)"
+        default: ""
+        type: string
       question_id:
         description: "Optional testing-area post ID (blank selects one binary question)"
         default: ""
@@ -43,6 +47,7 @@ jobs:
       - name: Run bot
         run: |
           if [ "${{ inputs.mode }}" = "probe" ]; then uv run python scripts/probe_models.py
+          elif [ "${{ inputs.mode }}" = "rerun" ]; then uv run python main.py --mode rerun --question-ids "$RERUN_IDS"
           else
             args=()
             if [ -n "$TEST_QUESTION_ID" ]; then args+=(--question-id "$TEST_QUESTION_ID"); fi
@@ -50,6 +55,7 @@ jobs:
           fi
         env:
           TEST_QUESTION_ID: ${{ inputs.question_id }}
+          RERUN_IDS: ${{ inputs.question_ids }}
           LOG_LEVEL: WARNING
           METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
