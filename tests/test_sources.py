@@ -93,7 +93,7 @@ ARTICLE = "<html><body><script>x()</script><p>" + "Real words about the reservoi
 def test_jina_page_used_when_fine(monkeypatch):
     calls = []
     monkeypatch.setattr(D.requests, "get", lambda url, **kw: calls.append(url) or Resp("word " * 200, ctype="text/plain"))
-    text, how = D._fetch_page("https://example.org/p")
+    text, how, shape = D._fetch_page("https://example.org/p")
     assert how == "jina" and len(calls) == 1
 
 
@@ -103,7 +103,7 @@ def test_direct_fallback_when_jina_blocked_errors_or_is_only_links(monkeypatch, 
     def get(url, **kw):
         return jina if url.startswith("https://r.jina.ai/") else Resp(ARTICLE)
     monkeypatch.setattr(D.requests, "get", get)
-    text, how = D._fetch_page("https://example.org/p")
+    text, how, shape = D._fetch_page("https://example.org/p")
     assert how == "direct" and "Real words about the reservoir." in text and "x()" not in text
 
 
@@ -123,3 +123,23 @@ def test_long_table_keeps_headers_and_newest_rows():
 def test_long_prose_is_cut_as_before():
     text = "word " * 5000
     assert D._keep_recent(text, 1000) == text[:1000]
+
+
+def test_resolution_urls_skip_metaculus_and_wiki_policy_unescape_and_dedupe():
+    criteria = ("Resolves per https://www.weather.gov/wrh/Climate?wfo=okx\\&tab=nowdata. "
+                "Terms as in https://www.metaculus.com/faq/#definitions and https://www.metaculus.com/questions/46010")
+    fine = ("Same page: https://www.weather.gov/wrh/Climate?wfo=okx&tab=nowdata ; edits per "
+            "https://en.wikipedia.org/wiki/Wikipedia:Edit_warring ; list at "
+            "https://en.wikipedia.org/wiki/List_of_Falcon_9_and_Falcon_Heavy_launches#2026 and https://fred.stlouisfed.org/x")
+    assert D.resolution_urls(criteria, fine) == [
+        "https://www.weather.gov/wrh/Climate?wfo=okx&tab=nowdata",
+        "https://en.wikipedia.org/wiki/List_of_Falcon_9_and_Falcon_Heavy_launches#2026",
+    ]
+    assert D.resolution_urls(None, None) == []
+
+
+def test_fetch_logs_page_shape(monkeypatch):
+    rows = "\n".join(f"{y},{y}.1,{y}.2" for y in range(1900, 2027)) * 20
+    monkeypatch.setattr(D.requests, "get", lambda url, **kw: Resp(rows, ctype="text/plain"))
+    text, how, shape = D._fetch_page("https://example.org/table")
+    assert shape["tabular"] and shape["kept"] == "head+newest rows" and shape["raw_chars"] == len(rows)

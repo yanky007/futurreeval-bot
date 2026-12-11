@@ -11,6 +11,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 
+from urllib.parse import urlsplit
+
 import requests
 from asknews_sdk import AsyncAskNewsSDK
 from forecasting_tools import AskNewsSearcher, GeneralLlm, MetaculusQuestion, clean_indents
@@ -18,7 +20,7 @@ from google import genai
 from google.genai import types
 
 from bot import config as cfg
-from bot.sources import format_sources, nest_headings, split_sources
+from bot.sources import format_sources, nest_headings, normalize_url, split_sources
 
 URL_RE = re.compile(r"https?://[^\s)\]>\"'<]+")
 
@@ -201,6 +203,28 @@ def _looks_tabular(lines: list[str]) -> bool:
     return hits >= 0.6 * len(rows)
 
 
+_SKIP_HOSTS = ("metaculus.com",)  # never fetched: a question page can show the community forecast
+_WIKI_PROJECT = re.compile(r"wikipedia\.org/wiki/(?:Wikipedia|Help|Talk|Template|Category):", re.I)
+
+
+def resolution_urls(*texts: str, k: int = 2) -> list[str]:
+    """The first k distinct external links in the criteria and fine print.
+    Drops Markdown escapes ('\\&' -> '&'), Metaculus pages and Wikipedia's own policy pages."""
+    out, seen = [], set()
+    for u in URL_RE.findall(" ".join(t or "" for t in texts)):
+        u = u.replace("\\", "").rstrip(".,;:*_`")
+        host = urlsplit(u).netloc.lower()
+        if any(host == h or host.endswith("." + h) for h in _SKIP_HOSTS) or _WIKI_PROJECT.search(u):
+            continue
+        key = normalize_url(u)
+        if key not in seen:
+            seen.add(key)
+            out.append(u)
+        if len(out) == k:
+            break
+    return out
+
+
 def _keep_recent(text: str, limit: int) -> str:
     """Pages within the limit pass whole. A long table keeps its first 20 lines (the headers)
     and as much of its end, the newest rows, as fits. Any other long page is cut as before."""
@@ -221,8 +245,24 @@ def _keep_recent(text: str, limit: int) -> str:
     return f"{head}\n... ({omitted} older rows omitted) ...\n" + "\n".join(reversed(tail))
 
 
-def _fetch_page(url: str) -> tuple[str, str]:
-    """Returns (text, how): how is 'jina' or 'direct'. Raises if both routes fail.
+def _shape_after(text: str) -> dict:
+    if len(text) <= cfg.PAGE_CHARS:
+        kept = "whole"
+    else:
+        kept = "head+newest rows" if _looks_tabular(text.splitlines()) else "first chars"
+    return page_shape(text, kept)
+
+
+def page_shape(text: str, kept: str) -> dict:
+    """Logged with each fetch, to see why a long table was or wasn't trimmed to its newest rows."""
+    lines = text.splitlines()
+    return {"raw_chars": len(text), "lines": len(lines), "longest_line": max((len(x) for x in lines), default=0),
+            "tabular": _looks_tabular(lines), "kept": kept}
+
+
+def _fetch_page(url: str) -> tuple[str, str, dict]:
+    """Returns (text, how, shape): how is 'jina' or 'direct'; shape describes the page before
+    trimming (see page_shape). Raises if both routes fail.
     Jina Reader first, exactly as before; a direct request from the runner if Jina errors
     or returns a block screen or a page of navigation links."""
     jina_error = None
@@ -230,7 +270,7 @@ def _fetch_page(url: str) -> tuple[str, str]:
         r = requests.get(f"https://r.jina.ai/{url}", timeout=30)
         r.raise_for_status()
         if not _unusable(r.text):
-            return _keep_recent(r.text, cfg.PAGE_CHARS), "jina"
+            return _keep_recent(r.text, cfg.PAGE_CHARS), "jina", _shape_after(r.text)
         jina_error = "unusable page"
     except Exception as e:  # noqa: BLE001
         jina_error = type(e).__name__
@@ -243,7 +283,7 @@ def _fetch_page(url: str) -> tuple[str, str]:
     text = _html_to_text(r.text) if "html" in ctype else r.text
     if _unusable(text) and "html" in ctype:
         raise RuntimeError(f"jina: {jina_error}; direct: unusable page")
-    return _keep_recent(text, cfg.PAGE_CHARS), "direct"
+    return _keep_recent(text, cfg.PAGE_CHARS), "direct", _shape_after(text)
 
 
 class SourceDisabled(RuntimeError):
@@ -271,13 +311,13 @@ async def dossier_asknews(q: MetaculusQuestion) -> str:
     if not cfg.use_asknews():
         raise SourceDisabled("AskNews disabled (USE_ASKNEWS=false)")
     news, known = await _latest_news(q.question_text)
-    urls = URL_RE.findall(f"{q.resolution_criteria or ''} {q.fine_print or ''}")[:2]
+    urls = resolution_urls(q.resolution_criteria, q.fine_print)
     pages, fetches = [], []
     for u in urls:
         try:
-            text, how = await asyncio.to_thread(_fetch_page, u)
+            text, how, shape = await asyncio.to_thread(_fetch_page, u)
             pages.append(f"### {u}\n" + text)
-            fetches.append({"url": u, "how": how, "chars": len(text)})
+            fetches.append({"url": u, "how": how, "chars": len(text), "shape": shape})
         except Exception as e:  # a failed page fetch should not kill the dossier
             pages.append(f"### {u}\n(fetch failed: {type(e).__name__})")
             fetches.append({"url": u, "how": "failed", "error": str(e)[:200]})
