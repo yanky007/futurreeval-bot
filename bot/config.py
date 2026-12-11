@@ -29,8 +29,9 @@ ASKNEWS_IN_TESTS = False
 
 
 def use_planner() -> bool:
-    """Read at call time. PLANNER=false skips the crux planner (bot/planner.py)."""
-    return os.getenv("PLANNER", "true").strip().lower() != "false"
+    """PLANNER=false skips the crux planner (bot/planner.py). See bot/features.py."""
+    from bot.features import on
+    return on("PLANNER")
 
 
 def use_asknews() -> bool:

@@ -817,8 +817,8 @@ class ThreeByThreeBot(FallTemplateBot2026):
         super().__init__(*args, **kwargs)
         self.forecasters = cfg.build_forecasters()
         self.dossiers: dict[int, dict[str, str]] = {}  # what the forecasters read
-        self.dossier_details: dict[int, dict] = {}
-        self.plans: dict[int, dict | None] = {}  # planner cruxes per question (bot/planner.py)  # Dossier objects: raw text, sources, prose length
+        self.dossier_details: dict[int, dict] = {}  # Dossier objects: raw text, sources, prose length
+        self.plans: dict[int, dict | None] = {}  # planner cruxes per question (bot/planner.py)
         self.dossier_errors: dict[int, dict[str, str]] = {}
         self.dossier_flags: dict[int, dict[str, dict]] = {}
         self.members: dict[int, list[dict]] = {}
