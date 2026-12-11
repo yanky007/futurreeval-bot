@@ -71,7 +71,7 @@ def research_prompt(q: MetaculusQuestion) -> str:
         5. Evidence pointing each way.
         6. Anything conflicting, stale, or uncertain.
         7. Sources: a list of URLs with publication dates.
-        Keep it under 1,200 words. State units explicitly for every number.
+        State units explicitly for every number.
         """
     )
 
