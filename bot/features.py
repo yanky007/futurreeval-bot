@@ -11,7 +11,6 @@ import os
 
 DEFAULTS = {
     "PLANNER": True,               # Tier 2*: question-specific research questions (bot/planner.py)
-    "SPECIALIST_BRIEFS": True,     # Tier 3*: shared core + a brief per research route
     "FACT_SHEET": True,            # Tier 2: computed statistics from the resolution series
     "ONE_BY_THREE": True,          # Tier 2: each model reads all dossiers, shuffled order
     "SANITY_CHECKS": True,         # Tier 1: act only when a check fires
@@ -20,8 +19,8 @@ DEFAULTS = {
     "MC_GEOMETRIC": True,          # Tier 3: pool multiple choice like binary
     "POINT_MASS_QUESTION": True,   # Tier 3: ask for P(exactly a closed bound) directly
 }
-# * the planner and the briefs change what research looks for, so research can't be replayed;
-#   they rest on side-by-side runs rather than a replay guarantee.
+# * the planner changes what research looks for, so research can't be replayed; it rests on
+#   side-by-side runs rather than a replay guarantee.
 
 
 def on(name: str) -> bool:

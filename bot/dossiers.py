@@ -58,45 +58,11 @@ GENERAL_SECTIONS = [
     "Evidence pointing each way.",
     "Anything conflicting, stale, or uncertain.",
 ]
-# Specialist briefs (structural review, "Held: two changes to the research briefs"): a shared core
-# on every route, where redundancy cross-checks the facts the forecast rests on, then each route's
-# own brief. Every forecaster reads all three dossiers, so no single one has to be complete.
-CORE_SECTIONS = [
-    "Current status, as of today, of exactly what the resolution criteria measure, with the date and the source.",
-    "The latest value or state reported by the resolution source named in the criteria, if you can find it.",
-    "The deadline: which dates count under the criteria and fine print, and how many days are left.",
-]
-ROUTE_SECTIONS = {
-    "A": [
-        "Fine print: anything in the resolution criteria or fine print that changes what counts, with the exact wording.",
-        "Primary documents and official schedules: filings, rules, calendars and announcements bearing on the outcome before the deadline.",
-        "History and base rates with numbers: how often similar things happened over windows like this one, and historical ranges.",
-    ],
-    "B": [
-        "Market prices and betting odds for this exact outcome, with venue, date and price. If a market is for a related "
-        "but different outcome (another leaderboard, date, threshold or measure), say exactly how it differs. "
-        "If you find none, say so.",
-        "Analyst or expert consensus and official projections, with who, when and the figure.",
-    ],
-    "C": [
-        "Developments in the last few weeks that bear on the outcome, dated, most recent first.",
-        "What the news says is coming up before the deadline.",
-    ],
-}
-CLOSING_SECTIONS = ["Anything conflicting, stale, or uncertain."]
-
-
-def research_prompt(q: MetaculusQuestion, cruxes: list[dict] | None = None, route: str | None = None) -> str:
-    """The prompt a researcher answers. With planner cruxes, a section lists them before Sources.
-    With SPECIALIST_BRIEFS on and a route given, the sections are the shared core plus that
-    route's brief; otherwise they are the general six, exactly as before."""
-    from bot.features import on
-
+def research_prompt(q: MetaculusQuestion, cruxes: list[dict] | None = None) -> str:
+    """The prompt every researcher answers: the same general sections for all three routes.
+    With planner cruxes, a section lists them before Sources; without, the prompt is as before."""
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    if route in ROUTE_SECTIONS and on("SPECIALIST_BRIEFS"):
-        sections = CORE_SECTIONS + ROUTE_SECTIONS[route] + CLOSING_SECTIONS
-    else:
-        sections = list(GENERAL_SECTIONS)
+    sections = list(GENERAL_SECTIONS)
     crux = crux_section(cruxes or [], number=len(sections) + 1)
     lines = [f"{i}. {t}" for i, t in enumerate(sections, 1)]
     if crux:
@@ -135,7 +101,7 @@ async def dossier_sol(q: MetaculusQuestion, cruxes=None) -> str:
         web_search_options={"search_context_size": "medium"},
         reasoning={"effort": cfg.RESEARCH_EFFORT},
     )
-    return await llm.invoke(research_prompt(q, cruxes, "A"))
+    return await llm.invoke(research_prompt(q, cruxes))
 
 
 def _sol_searcher() -> GeneralLlm:
@@ -179,7 +145,7 @@ def _gemini() -> genai.Client:
 async def dossier_gemini(q: MetaculusQuestion, cruxes=None) -> str:
     resp = await _gemini().aio.models.generate_content(
         model=cfg.GEMINI_MODEL,
-        contents=research_prompt(q, cruxes, "B"),
+        contents=research_prompt(q, cruxes),
         config=types.GenerateContentConfig(
             tools=[
                 # No domain filter: exclude_domains is Vertex-only and the Developer API rejects it.
@@ -414,7 +380,7 @@ async def dossier_asknews(q: MetaculusQuestion, cruxes=None) -> str:
         reasoning_effort="low",
     )
     prompt = (
-        research_prompt(q, cruxes, "C")
+        research_prompt(q, cruxes)
         + "\n\nBuild the dossier using ONLY the material below. Do not add outside facts.\n\n"
         + raw[: cfg.RAW_CHARS]
     )

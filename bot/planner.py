@@ -22,10 +22,12 @@ ADD_MAX = 2
 MODELS = ("sol", "opus", "gemini")
 
 BASE_QUESTIONS = """\
-- The current status and latest reported value of exactly what the resolution criteria measure.
-- The deadline, and scheduled events before it that could move the outcome.
-- Base rates and historical ranges; market prices, betting odds and expert consensus.
-- Recent developments, evidence pointing each way, and anything conflicting or stale."""
+1. Current status, as of today, of exactly what the resolution criteria measure.
+2. The latest value or state reported by the resolution source.
+3. Scheduled events between now and the resolution date that could move the outcome.
+4. Base rates or reference classes with numbers.
+5. Evidence pointing each way.
+6. Anything conflicting, stale, or uncertain."""
 
 
 def planner_order(post_id: int) -> list[str]:
@@ -46,8 +48,8 @@ def _question_block(q: MetaculusQuestion) -> str:
 def first_prompt(q: MetaculusQuestion) -> str:
     return clean_indents(f"""
         You are planning the research for a forecasting question. You will NOT forecast it.
-        Three researchers will search the web for the forecaster. Between them they already cover
-        these standard topics for every forecast:
+        Three researchers will search the web for the forecaster. They already answer these
+        standard questions for every forecast:
         {BASE_QUESTIONS}
 
         {_question_block(q)}
@@ -56,7 +58,7 @@ def first_prompt(q: MetaculusQuestion) -> str:
         facts whose answers would most change the probability. Each must be answerable by
         research today (a fact, a number, a date, a schedule, an official statement, a market
         price), not a request for a judgment or a forecast. Do not restate the standard
-        topics. Fewer is fine if fewer matter.
+        questions. Fewer is fine if fewer matter.
 
         Write each on its own line, starting with "CRUX:". If none would add value, write "NONE".
         """)
@@ -66,8 +68,8 @@ def later_prompt(q: MetaculusQuestion, cruxes: list[dict]) -> str:
     listed = "\n".join(f"{i}. {c['text']}" for i, c in enumerate(cruxes, 1)) or "(none yet)"
     return clean_indents(f"""
         You are planning the research for a forecasting question. You will NOT forecast it.
-        Three researchers will search the web for the forecaster. Between them they already cover
-        these standard topics for every forecast:
+        Three researchers will search the web for the forecaster. They already answer these
+        standard questions for every forecast:
         {BASE_QUESTIONS}
 
         {_question_block(q)}
@@ -79,7 +81,7 @@ def later_prompt(q: MetaculusQuestion, cruxes: list[dict]) -> str:
         2. If an important fact is still missing, add up to {ADD_MAX} questions, each on its own
            line starting with "ADD:". Each must be answerable by research today (a fact, a number,
            a date, a schedule, an official statement, a market price), not a judgment. Do not
-           reword a listed question or restate the standard topics.
+           reword a listed question or restate the standard ones.
         If you endorse nothing and add nothing, write "NONE".
         """)
 

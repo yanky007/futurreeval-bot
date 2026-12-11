@@ -10,7 +10,6 @@ from bot import checks as C
 from bot import config as cfg
 from bot import fact_sheet as F
 from bot.cells import balanced_orders, grid
-from bot.dossiers import research_prompt
 from bot.postprocess import geometric_mc, logodds_mean
 from bot.prompt_rules import point_mass_anchors, status_quo_procedure
 from forecasting_tools import (NumericDistribution, NumericQuestion,
@@ -62,19 +61,6 @@ def test_one_by_three_runs_three_forecasts_each_reading_all_dossiers(monkeypatch
     write_run_log(bot, reports, "dry_run")
     rec = json.loads(next((tmp_path / "logs").rglob("*.json")).read_text())
     assert rec["features"]["ONE_BY_THREE"] is True and len(rec["members"]) == 3
-
-
-# ---- specialist briefs ------------------------------------------------------------------------
-def test_specialist_briefs_share_a_core_and_differ_by_route(monkeypatch):
-    q = T.question()
-    monkeypatch.setenv("SPECIALIST_BRIEFS", "true")
-    a, b, c = (research_prompt(q, None, r) for r in "ABC")
-    core = "The deadline: which dates count"
-    assert all(core in x for x in (a, b, c))
-    assert "Market prices and betting odds" in b and "Market prices" not in a and "Market prices" not in c
-    assert "History and base rates" in a and "Developments in the last few weeks" in c
-    monkeypatch.setenv("SPECIALIST_BRIEFS", "false")
-    assert research_prompt(q, None, "B") == research_prompt(q)
 
 
 # ---- fact sheet ------------------------------------------------------------------------------
