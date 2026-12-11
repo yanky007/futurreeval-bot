@@ -143,3 +143,8 @@ def test_fetch_logs_page_shape(monkeypatch):
     monkeypatch.setattr(D.requests, "get", lambda url, **kw: Resp(rows, ctype="text/plain"))
     text, how, shape = D._fetch_page("https://example.org/table")
     assert shape["tabular"] and shape["kept"] == "head+newest rows" and shape["raw_chars"] == len(rows)
+
+
+def test_wikipedia_data_pages_are_kept():
+    text = "https://en.wikipedia.org/wiki/Template:2026_Atlantic_hurricane_season and https://en.wikipedia.org/wiki/Talk:X"
+    assert D.resolution_urls(text) == ["https://en.wikipedia.org/wiki/Template:2026_Atlantic_hurricane_season"]

@@ -16,7 +16,7 @@ DEFAULTS = {
     "SANITY_CHECKS": True,         # Tier 1: act only when a check fires
     "DISAGREEMENT_CHECK": True,    # Tier 1: act only when the models are far apart
     "STATUS_QUO_PROCEDURE": True,  # Tier 3: base rate -> current state -> what moves you
-    "MC_GEOMETRIC": True,          # Tier 3: pool multiple choice like binary
+    "MC_GEOMETRIC": False,         # Tier 3: pool multiple choice like binary (aggregation only; invisible in reasoning)
     "POINT_MASS_QUESTION": True,   # Tier 3: ask for P(exactly a closed bound) directly
 }
 # * the planner changes what research looks for, so research can't be replayed; it rests on

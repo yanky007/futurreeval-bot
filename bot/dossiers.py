@@ -242,7 +242,7 @@ def _looks_tabular(lines: list[str]) -> bool:
 
 
 _SKIP_HOSTS = ("metaculus.com",)  # never fetched: a question page can show the community forecast
-_WIKI_PROJECT = re.compile(r"wikipedia\.org/wiki/(?:Wikipedia|Help|Talk|Template|Category):", re.I)
+_WIKI_PROJECT = re.compile(r"wikipedia\.org/wiki/(?:Wikipedia|Help|Talk):", re.I)  # policy, help, talk: never data
 
 
 def resolution_urls(*texts: str, k: int = 2) -> list[str]:
