@@ -73,9 +73,14 @@ def parse_long(text: str, today: date) -> tuple[list[tuple[date, float]], list[s
     block of consecutive parsed rows. single_valued is False when rows carry several numbers
     (open/high/low/close and the like): then no statistic is computed, since the column that
     resolves the question can't be known from the page alone."""
-    rows, block, best = [], [], []
+    blocks, block = [], []
     for line in text.splitlines():
         if not line.strip():
+            continue
+        if "http" in line or "](" in line:  # a link or citation line is never a data row
+            if block:
+                blocks.append(block)
+            block = []
             continue
         hit = find_date(line)
         if hit and date(1900, 1, 1) <= hit[0] <= today:
@@ -84,13 +89,16 @@ def parse_long(text: str, today: date) -> tuple[list[tuple[date, float]], list[s
             if nums:
                 block.append((d, nums, line.strip()))
             continue  # a dated row with no value (a holiday, a blank) doesn't end the table
-        if len(block) > len(best):
-            best = block
+        if block:
+            blocks.append(block)
         block = []
-    if len(block) > len(best):
-        best = block
-    if len(best) < MIN_RUN:
+    if block:
+        blocks.append(block)
+    blocks = [b for b in blocks if len(b) >= MIN_RUN]
+    if not blocks:
         return [], [], True
+    # Several tables on one page: take the one with the newest date, never a merge of them
+    best = max(blocks, key=lambda b: (max(d for d, _, _ in b), len(b)))
     single = sum(len(n) == 1 for _, n, _ in best) >= 0.7 * len(best)
     by_date: dict[date, float] = {}
     for d, nums, _ in best:
@@ -121,6 +129,7 @@ def parse_wide(text: str, today: date) -> tuple[list[tuple[date, float]], list[s
     """A year-by-month table (a header naming the months, one row per year), read as a
     monthly series dated at each month's end. Blank or missing months are skipped."""
     lines = [x for x in text.splitlines() if x.strip()]
+    found = []
     for i, line in enumerate(lines):
         cells = [c.lower() for c in _cells(line) if c]
         months = [c for c in cells if c[:3] in MONTHS and len(c) <= 9]
@@ -144,8 +153,11 @@ def parse_wide(text: str, today: date) -> tuple[list[tuple[date, float]], list[s
                     series.append((min(end, today), nums[0]))
             raw.append(row.strip())
         if len(series) >= MIN_ROWS:
-            return sorted(dict(series).items()), raw
-    return [], []
+            found.append((sorted(dict(series).items()), raw))
+    if not found:
+        return [], []
+    # Several tables on one page (one per decade, say): take the one with the newest date
+    return max(found, key=lambda f: (f[0][-1][0], len(f[0])))
 
 
 def window_stats(series: list[tuple[date, float]], horizon_days: int) -> dict | None:
@@ -218,19 +230,32 @@ def _resolution_date(q) -> date | None:
 
 
 def sheet_from_text(url: str, how: str, text: str, q, today: date) -> dict | None:
+    """A fact sheet from one page, or a dict with empty text and the reason there is none, or
+    None when the page holds no table at all."""
+    candidates, reasons = [], []
     series, rows, single = parse_long(text, today)
-    if len(series) < MIN_ROWS:
-        wide, wrows = parse_wide(text, today)
-        if wide:
-            series, rows, single = wide, wrows, True
-    if len(series) < MIN_ROWS:
-        return None
+    if len(series) >= MIN_ROWS:
+        if single:
+            candidates.append((series, rows))
+        else:  # which column resolves the question can't be told from the page
+            reasons.append("multi-column rows")
+    wide, wrows = parse_wide(text, today)
+    if wide:
+        candidates.append((wide, wrows))
+    if not candidates:
+        return {"text": "", "reason": reasons[0]} if reasons else None
+    series, rows = max(candidates, key=lambda c: (c[0][-1][0], len(c[0])))  # the newest table
+    ords = [d.toordinal() for d, _ in series]
+    spacing = float(np.median(np.diff(ords)))
+    age = (today - series[-1][0]).days
+    if age > max(14, 3 * spacing):
+        return {"text": "", "reason": f"stale: newest value {series[-1][0]} is {age} days old"}
     res = _resolution_date(q)
     horizon = (res - series[-1][0]).days if res else 0
-    stats = window_stats(series, horizon) if single and res else None
-    return {"url": url, "how": how, "points": len(series), "single_valued": single,
+    stats = window_stats(series, horizon) if res else None
+    return {"url": url, "how": how, "points": len(series), "single_valued": True,
             "latest": [str(series[-1][0]), series[-1][1]], "stats": stats,
-            "text": render(url, how, series, rows, stats, horizon, res, single)}
+            "text": render(url, how, series, rows, stats, horizon, res, True)}
 
 
 async def build_fact_sheet(q) -> dict | None:
@@ -253,13 +278,13 @@ async def build_fact_sheet(q) -> dict | None:
                     tried.append({"url": link, "error": str(e)[:200]})
                     continue
                 sheet = sheet_from_text(link, dhow, data, q, today)
-                if sheet:
+                if sheet and sheet.get("text"):
                     return {**sheet, "tried": tried}
-                tried.append({"url": link, "result": "no series"})
+                tried.append({"url": link, "result": (sheet or {}).get("reason", "no series")})
             sheet = sheet_from_text(url, how, text, q, today)
-            if sheet:
+            if sheet and sheet.get("text"):
                 return {**sheet, "tried": tried}
-            tried.append({"url": url, "result": "no series"})
+            tried.append({"url": url, "result": (sheet or {}).get("reason", "no series")})
     except Exception as e:  # noqa: BLE001
         logger.warning(f"fact sheet failed: {e}")
         tried.append({"error": f"{type(e).__name__}: {e}"[:200]})

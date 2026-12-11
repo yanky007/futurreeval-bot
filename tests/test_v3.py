@@ -93,14 +93,41 @@ def test_fact_sheet_from_a_year_by_month_table_reads_the_latest_month():
     assert sheet["stats"]["steps"] == 1
 
 
-def test_no_fact_sheet_from_prose_or_multi_column_rows_get_no_statistics():
+def test_no_fact_sheet_from_prose_or_multi_column_rows():
     q = SimpleNamespace(scheduled_resolution_time=datetime(2026, 12, 18, tzinfo=timezone.utc))
     assert F.sheet_from_text("u", "jina", "Dec 9, 2026: 3 people hurt.\nMore text.", q, date(2026, 12, 11)) is None
     ohlc = "\n".join(f"| Dec {d}, 2026 | 100.{d} | 101.{d} | 99.{d} | 100.{d} |" for d in range(1, 10))
     ohlc += "\n" + "\n".join(f"| Nov {d}, 2026 | 90.{d} | 91.{d} | 89.{d} | 90.{d} |" for d in range(1, 29))
     sheet = F.sheet_from_text("u", "jina", ohlc, q, date(2026, 12, 11))
-    assert sheet and not sheet["single_valued"] and sheet["stats"] is None
-    assert "no statistic is computed" in sheet["text"]
+    assert sheet["text"] == "" and sheet["reason"] == "multi-column rows"
+
+
+def test_citation_lists_are_not_tables():
+    # Falcon (46824): Wikipedia's dated reference list read as a table
+    refs = "\n".join(f"{n}. [↑](https://en.wikipedia.org/wiki/X#cite_ref-{n})[\"Launch {n}\"](https://news.example/{n}). "
+                     f"December {1 + n % 9}, 2026. Retrieved December {1 + n % 9}, 2026." for n in range(380, 400))
+    q = SimpleNamespace(scheduled_resolution_time=datetime(2026, 12, 31, tzinfo=timezone.utc))
+    assert F.sheet_from_text("u", "jina", refs, q, date(2026, 12, 11)) is None
+
+
+def _wide(years, last_months=12):
+    hdr = "| YEAR | JAN | FEB | MAR | APR | MAY | JUN | JUL | AUG | SEP | OCT | NOV | DEC |"
+    rows = [hdr]
+    for y in years:
+        n = last_months if y == years[-1] else 12
+        vals = [f"1,{40 + y % 5}.{m}0" for m in range(n)] + [""] * (12 - n)
+        rows.append(f"| {y} | " + " | ".join(vals) + " |")
+    return rows
+
+
+def test_split_tables_take_the_newest_and_stale_ones_are_refused():
+    # Lake Mead (46826): the page splits its table; the first part ends in 2016
+    q = SimpleNamespace(scheduled_resolution_time=datetime(2027, 1, 10, tzinfo=timezone.utc))
+    page = "\n".join(_wide(range(1935, 2017)) + ["", "Notes about the data.", ""] + _wide(range(2017, 2027), 11))
+    sheet = F.sheet_from_text("u", "jina", page, q, date(2026, 12, 11))
+    assert sheet["latest"][0] == "2026-11-30"
+    stale = F.sheet_from_text("u", "jina", "\n".join(_wide(range(1935, 2017))), q, date(2026, 12, 11))
+    assert stale["text"] == "" and stale["reason"].startswith("stale")
 
 
 def test_fact_sheet_follows_a_linked_csv(monkeypatch):
@@ -229,3 +256,13 @@ def test_point_mass_anchor_sets_the_first_bin():
     d = NumericDistribution.from_question([Percentile(percentile=p, value=v) for p, v in merged], q)
     cdf = [x.percentile for x in d.get_cdf()]
     assert cdf[1] == pytest.approx(0.35, abs=0.02)  # mass at the end of the first bin
+
+
+def test_checker_sees_the_displayed_range_not_bin_edges():
+    from forecasting_tools import DiscreteQuestion
+    q = DiscreteQuestion(question_text="Snow?", id_of_post=46275, id_of_question=1, page_url="u", resolution_criteria="S.",
+                         lower_bound=-0.05, upper_bound=8.05, open_lower_bound=False, open_upper_bound=True,
+                         nominal_lower_bound=0.0, nominal_upper_bound=8.0, cdf_size=82)
+    value = [{"p": 0.5, "v": -0.0499919}, {"p": 0.7, "v": 1.0}, {"p": 0.95, "v": 5.0}]
+    text = C.summarize_forecast(q, value)
+    assert "-0.05" not in text and "5th: 0," in text and "from 0 to 8" in text

@@ -53,6 +53,28 @@ def _quantile(points, u):
     return float(np.interp(u, ps, vs))
 
 
+def _shown_range(q) -> tuple[float | None, float | None]:
+    """The range the question displays. A discrete question stores its bounds at bin edges (half
+    a step outside the outcomes), so raw values there read as impossible ones, like -0.05 inches."""
+    lo = getattr(q, "nominal_lower_bound", None)
+    hi = getattr(q, "nominal_upper_bound", None)
+    lo = lo if lo is not None else getattr(q, "lower_bound", None)
+    hi = hi if hi is not None else getattr(q, "upper_bound", None)
+    as_float = lambda x: x.timestamp() if isinstance(x, datetime) else x  # noqa: E731
+    return as_float(lo), as_float(hi)
+
+
+def _show(q, x: float) -> str:
+    lo, hi = _shown_range(q)
+    if lo is not None and x < lo:
+        x = lo
+    if hi is not None and x > hi:
+        x = hi
+    if isinstance(q, DateQuestion):
+        return datetime.fromtimestamp(x, tz=timezone.utc).strftime("%Y-%m-%d")
+    return f"{x:.6g}"
+
+
 def summarize_forecast(q, value) -> str:
     k = _kind(q)
     if k == "binary":
@@ -60,8 +82,10 @@ def summarize_forecast(q, value) -> str:
     if k == "mc":
         return "; ".join(f"{o['option_name']}: {o['probability'] * 100:.1f}%" for o in _options(value))
     pts = sorted(value, key=lambda x: x["p"])
-    qs = ", ".join(f"{int(u * 100)}th: {_quantile(pts, u):.6g}" for u in (0.05, 0.25, 0.5, 0.75, 0.95))
-    return f"Percentiles: {qs}. Cumulative probability at the lowest declared value: {pts[0]['p']:.3f}; at the highest: {pts[-1]['p']:.3f}."
+    qs = ", ".join(f"{int(u * 100)}th: {_show(q, _quantile(pts, u))}" for u in (0.05, 0.25, 0.5, 0.75, 0.95))
+    lo, hi = _shown_range(q)
+    rng = f" Possible outcomes run from {_show(q, lo)} to {_show(q, hi)}." if lo is not None and hi is not None else ""
+    return f"Percentiles: {qs}.{rng} A percentile at the lowest possible outcome means that much probability sits exactly there."
 
 
 # ---- sanity checks -------------------------------------------------------------------------
