@@ -1,0 +1,245 @@
+"""v3 switches: 1x3, specialist briefs, fact sheet, checks, and the three judgment changes. No network."""
+import asyncio
+import json
+from datetime import date, datetime, timedelta, timezone
+from types import SimpleNamespace
+
+import pytest
+import test_pipeline_offline as T
+from bot import checks as C
+from bot import config as cfg
+from bot import fact_sheet as F
+from bot.cells import balanced_orders, grid
+from bot.dossiers import research_prompt
+from bot.postprocess import geometric_mc, logodds_mean
+from bot.prompt_rules import point_mass_anchors, status_quo_procedure
+from forecasting_tools import (NumericDistribution, NumericQuestion,
+                               Percentile, PredictedOption, PredictedOptionList)
+
+
+# ---- 1x3 ---------------------------------------------------------------------------------
+def test_balanced_orders_each_dossier_leads_once_and_seed_reproduces():
+    for seed in ("1:a", "2:b", "3:c", "46825:999"):
+        o = balanced_orders(["A", "B", "C"], ["sol", "opus", "gemini"], seed)
+        assert sorted(v[0] for v in o.values()) == ["A", "B", "C"]
+        assert all(sorted(v) == ["A", "B", "C"] for v in o.values())
+        assert o == balanced_orders(["A", "B", "C"], ["sol", "opus", "gemini"], seed)
+    two = balanced_orders(["A", "C"], ["sol", "opus", "gemini"], "x")
+    assert {v for v in two.values()} == {("A", "C"), ("C", "A")}
+
+
+def test_grid_switch():
+    assert len(grid(["A", "B", "C"], one_by_three=False)) == 9
+    cells = grid(["A", "B", "C"], seed="s", one_by_three=True)
+    assert [c.model for c in cells] == list(cfg.MODELS) and all(c.dossier == "ALL" for c in cells)
+
+
+class Recording(T.FakeLlm):
+    def __init__(self, p):
+        super().__init__(p)
+        self.prompts = []
+
+    async def invoke(self, prompt):
+        self.prompts.append(prompt)
+        return await super().invoke(prompt)
+
+
+def test_one_by_three_runs_three_forecasts_each_reading_all_dossiers(monkeypatch, tmp_path):
+    from bot.log_store import write_run_log
+    monkeypatch.setenv("ONE_BY_THREE", "true")
+    bot = T.make_bot(monkeypatch, {"sol": 30, "opus": 40, "gemini": 50})
+    bot.forecasters = {m: Recording(p) for m, p in {"sol": 30, "opus": 40, "gemini": 50}.items()}
+    reports = asyncio.run(bot.forecast_questions([T.question()], return_exceptions=True))
+    members = bot.members[123]
+    assert len(members) == 3 and all(m["ok"] and m["dossier"] == "ALL" for m in members)
+    for m in members:
+        prompt = bot.forecasters[m["model"]].prompts[0]
+        heads = [prompt.index(f"## Dossier {d}:") for d in m["dossier_order"]]
+        assert heads == sorted(heads)  # read in the logged order
+    assert sorted(m["dossier_order"][0] for m in members) == ["A", "B", "C"]
+    assert reports[0].prediction == pytest.approx(logodds_mean([.3, .4, .5], cfg.LOGODDS_CELL_BOUNDS))
+    monkeypatch.chdir(tmp_path)
+    write_run_log(bot, reports, "dry_run")
+    rec = json.loads(next((tmp_path / "logs").rglob("*.json")).read_text())
+    assert rec["features"]["ONE_BY_THREE"] is True and len(rec["members"]) == 3
+
+
+# ---- specialist briefs ------------------------------------------------------------------------
+def test_specialist_briefs_share_a_core_and_differ_by_route(monkeypatch):
+    q = T.question()
+    monkeypatch.setenv("SPECIALIST_BRIEFS", "true")
+    a, b, c = (research_prompt(q, None, r) for r in "ABC")
+    core = "The deadline: which dates count"
+    assert all(core in x for x in (a, b, c))
+    assert "Market prices and betting odds" in b and "Market prices" not in a and "Market prices" not in c
+    assert "History and base rates" in a and "Developments in the last few weeks" in c
+    monkeypatch.setenv("SPECIALIST_BRIEFS", "false")
+    assert research_prompt(q, None, "B") == research_prompt(q)
+
+
+# ---- fact sheet ------------------------------------------------------------------------------
+def _csv(n_days=900, end=date(2026, 12, 9)):
+    rows, v, d = ["observation_date,SERIES"], 3.0, end - timedelta(days=n_days)
+    while d <= end:
+        if d.weekday() < 5:
+            v += 0.01
+            rows.append(f"{d},{v:.2f}")
+        d += timedelta(days=1)
+    rows.insert(5, "2024-07-04,.")  # a holiday with no value doesn't end the table
+    return "\n".join(rows)
+
+
+def test_fact_sheet_from_a_daily_csv():
+    q = SimpleNamespace(scheduled_resolution_time=datetime(2026, 12, 18, tzinfo=timezone.utc))
+    sheet = F.sheet_from_text("https://x/data.csv", "direct", _csv(), q, date(2026, 12, 11))
+    assert sheet["latest"][0] == "2026-12-09" and sheet["single_valued"]
+    assert sheet["stats"]["windows"] > 100 and sheet["stats"]["change"][50] > 0
+    assert "Raw rows as fetched" in sheet["text"] and "2026-12-09," in sheet["text"]
+
+
+def test_fact_sheet_from_a_year_by_month_table_reads_the_latest_month():
+    hdr = "| YEAR | JAN | FEB | MAR | APR | MAY | JUN | JUL | AUG | SEP | OCT | NOV | DEC |"
+    rows = [hdr] + [f"| {y} | " + " | ".join(f"1,{40 + (y % 5)}.{m}0" for m in range(12)) + " |" for y in range(1990, 2026)]
+    rows.append("| 2026 | " + " | ".join(f"1,041.{m}0" for m in range(11)) + " |  |")
+    q = SimpleNamespace(scheduled_resolution_time=datetime(2027, 1, 10, tzinfo=timezone.utc))
+    sheet = F.sheet_from_text("u", "jina", "\n".join(rows), q, date(2026, 12, 11))
+    assert sheet["latest"] == ["2026-11-30", 1041.1]
+    assert sheet["stats"]["steps"] == 1
+
+
+def test_no_fact_sheet_from_prose_or_multi_column_rows_get_no_statistics():
+    q = SimpleNamespace(scheduled_resolution_time=datetime(2026, 12, 18, tzinfo=timezone.utc))
+    assert F.sheet_from_text("u", "jina", "Dec 9, 2026: 3 people hurt.\nMore text.", q, date(2026, 12, 11)) is None
+    ohlc = "\n".join(f"| Dec {d}, 2026 | 100.{d} | 101.{d} | 99.{d} | 100.{d} |" for d in range(1, 10))
+    ohlc += "\n" + "\n".join(f"| Nov {d}, 2026 | 90.{d} | 91.{d} | 89.{d} | 90.{d} |" for d in range(1, 29))
+    sheet = F.sheet_from_text("u", "jina", ohlc, q, date(2026, 12, 11))
+    assert sheet and not sheet["single_valued"] and sheet["stats"] is None
+    assert "no statistic is computed" in sheet["text"]
+
+
+def test_fact_sheet_follows_a_linked_csv(monkeypatch):
+    page = "Series page. Download: [CSV](https://data.example.org/graph.csv?id=X)\n" + "words " * 100
+
+    def fake_fetch(url, direct_first=False):
+        return (_csv(), "direct") if "graph.csv" in url else (page, "jina")
+    monkeypatch.setattr(F, "_fetch_raw", fake_fetch)
+    q = SimpleNamespace(resolution_criteria="Per https://data.example.org/series/X", fine_print="",
+                        scheduled_resolution_time=datetime(2026, 12, 18, tzinfo=timezone.utc))
+    sheet = asyncio.run(F.build_fact_sheet(q))
+    assert sheet["url"].startswith("https://data.example.org/graph.csv")
+
+
+# ---- sanity checks ---------------------------------------------------------------------------
+def test_code_flag_on_a_mismatched_binary_answer():
+    q = T.question()
+    rec = {"ok": True, "cell": "sol[ABC]", "value": 0.30, "reasoning": "... Probability: 45%"}
+    assert "45%" in C.code_flag(None, q, rec)
+    assert C.code_flag(None, q, {**rec, "reasoning": "Probability: 30%"}) is None
+
+
+def _run_with_checks(monkeypatch, flags, opus_drop):
+    monkeypatch.setenv("ONE_BY_THREE", "true")
+    monkeypatch.setenv("SANITY_CHECKS", "true")
+    seen = {"calls": 0}
+
+    async def fake_model_flag(bot, q, record):
+        seen["calls"] += 1
+        return flags(record)
+
+    async def fake_confirm(bot, q, record, reason):
+        return opus_drop, "test"
+    monkeypatch.setattr(C, "model_flag", fake_model_flag)
+    monkeypatch.setattr(C, "opus_confirms_drop", fake_confirm)
+    bot = T.make_bot(monkeypatch, {"sol": 30, "opus": 40, "gemini": 50})
+    report = asyncio.run(bot.forecast_questions([T.question()]))[0]
+    return bot, report, seen
+
+
+def test_a_flag_that_persists_drops_the_forecast_when_opus_agrees(monkeypatch):
+    bot, report, _ = _run_with_checks(monkeypatch, lambda r: "already settled" if r["model"] == "sol" else None, True)
+    sol = next(m for m in bot.members[123] if m["model"] == "sol")
+    assert sol["dropped"] and len(sol["history"]) == 1 and "Reviewer note" in sol["notes"][-1]
+    assert report.prediction == pytest.approx(logodds_mean([.4, .5], cfg.LOGODDS_CELL_BOUNDS))
+    assert 123 in bot.review
+
+
+def test_a_passing_redo_is_kept_and_opus_keep_keeps_it(monkeypatch):
+    bot, report, _ = _run_with_checks(monkeypatch, lambda r: "x" if r["model"] == "sol" else None, False)
+    assert not any(m.get("dropped") for m in bot.members[123])
+    assert report.prediction == pytest.approx(logodds_mean([.3, .4, .5], cfg.LOGODDS_CELL_BOUNDS))
+
+
+def test_no_flags_change_nothing(monkeypatch):
+    bot, report, seen = _run_with_checks(monkeypatch, lambda r: None, True)
+    assert seen["calls"] == 3 and not any("history" in m for m in bot.members[123])
+    assert report.prediction == pytest.approx(logodds_mean([.3, .4, .5], cfg.LOGODDS_CELL_BOUNDS))
+
+
+# ---- disagreement check -------------------------------------------------------------------------
+def test_spread_measures():
+    q = T.question()
+    assert C.spread(q, [{"value": .1}, {"value": .5}]) == pytest.approx(2.197, abs=.01)
+    nq = SimpleNamespace()
+    iv = lambda a, b: [{"p": .25, "v": a}, {"p": .75, "v": b}]  # noqa: E731
+    assert C.spread(nq, [{"value": iv(0, 10)}, {"value": iv(5, 15)}]) == pytest.approx(1 - 5 / 15)
+
+
+@pytest.mark.parametrize("label", ["FACTUAL", "JUDGMENT"])
+def test_disagreement_factual_triggers_followup_and_redo(monkeypatch, label):
+    monkeypatch.setenv("ONE_BY_THREE", "true")
+    monkeypatch.setenv("DISAGREEMENT_CHECK", "true")
+
+    async def fake_classify(bot, q, records):
+        return label, "Was the vote held?", "luna"
+
+    async def fake_followup(q, rq):
+        return "Yes, on Dec 9. [1]"
+    monkeypatch.setattr(C, "classify", fake_classify)
+    monkeypatch.setattr(C, "followup_research", fake_followup)
+    bot = T.make_bot(monkeypatch, {"sol": 5, "opus": 40, "gemini": 90})  # far apart: fires
+    asyncio.run(bot.forecast_questions([T.question()]))
+    entry = next(e for e in bot.checks[123] if e["check"] == "disagreement")
+    assert entry["fired"] and entry["kind"] == label
+    redone = [m for m in bot.members[123] if m.get("history")]
+    assert len(redone) == (3 if label == "FACTUAL" else 0)
+    if label == "FACTUAL":
+        assert "Follow-up research" in redone[0]["notes"][-1]
+
+
+# ---- judgment switches -------------------------------------------------------------------------
+def test_status_quo_procedure_replaces_the_heuristic_in_real_prompts(monkeypatch):
+    monkeypatch.setenv("STATUS_QUO_PROCEDURE", "true")
+    bot = T.make_bot(monkeypatch, {"sol": 30, "opus": 40, "gemini": 50})
+    bot.forecasters = {m: Recording(p) for m, p in {"sol": 30, "opus": 40, "gemini": 50}.items()}
+    asyncio.run(bot.forecast_questions([T.question()]))
+    prompt = bot.forecasters["sol"].prompts[0]
+    assert "The base rate for this exact window" in prompt and "extra weight on the status quo" not in prompt
+    mc_line = ("You write your rationale remembering that (1) good forecasters put extra weight on the status quo "
+               "outcome since the world changes slowly most of the time, and (2) good forecasters leave")
+    assert "extra weight" not in status_quo_procedure(mc_line)
+
+
+def _pol(*ps):
+    return PredictedOptionList(predicted_options=[PredictedOption(option_name=f"o{i}", probability=p) for i, p in enumerate(ps)])
+
+
+def test_geometric_mc_matches_the_binary_rule_on_two_options():
+    preds = [_pol(.2, .8), _pol(.5, .5), _pol(.9, .1)]
+    g = geometric_mc(preds, ["o0", "o1"], 0.005)
+    assert g.predicted_options[0].probability == pytest.approx(logodds_mean([.2, .5, .9], (0.005, 0.995)))
+    assert sum(o.probability for o in geometric_mc([_pol(.5, .3, .2), _pol(.2, .3, .5)], [], .005).predicted_options) == pytest.approx(1)
+
+
+def test_point_mass_anchor_sets_the_first_bin():
+    q = NumericQuestion(question_text="Inches of snow?", id_of_post=9, id_of_question=9, page_url="u",
+                        resolution_criteria="Snow.", lower_bound=0.0, upper_bound=10.0, open_lower_bound=False,
+                        open_upper_bound=True, unit_of_measure="in", cdf_size=101)
+    anchors = point_mass_anchors(q, {"at_lower": 0.35})
+    assert anchors == [(0.35, pytest.approx(0.0, abs=1e-4))]
+    pts = [Percentile(percentile=.4, value=.5), Percentile(percentile=.6, value=2.0), Percentile(percentile=.9, value=6.0)]
+    from bot.postprocess import pin_percentiles
+    merged, _, _ = pin_percentiles([(p.percentile, p.value) for p in pts], anchors, lower=0, upper=10,
+                                   open_lower=False, open_upper=True)
+    d = NumericDistribution.from_question([Percentile(percentile=p, value=v) for p, v in merged], q)
+    cdf = [x.percentile for x in d.get_cdf()]
+    assert cdf[1] == pytest.approx(0.35, abs=0.02)  # mass at the end of the first bin

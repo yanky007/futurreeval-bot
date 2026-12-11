@@ -30,6 +30,17 @@ def aggregate_binary(ps: list[float], n_model_families: int) -> float:
     return clip(agg, bounds)
 
 
+def geometric_mc(preds, options: list[str], floor: float):
+    """Multiple choice pooled like binary (MC_GEOMETRIC): the normalized geometric mean of the
+    members' probabilities. With two options this is exactly the binary rule."""
+    logs = np.array([[np.log(max(o.probability, floor)) for o in p.predicted_options] for p in preds])
+    w = np.exp(logs.mean(axis=0))
+    w = w / w.sum()
+    names = [o.option_name for o in preds[0].predicted_options]
+    return PredictedOptionList(predicted_options=[
+        PredictedOption(option_name=n, probability=float(x)) for n, x in zip(names, w)])
+
+
 def _norm(s: str) -> str:
     # Case and whitespace only. Symbols like -, <, >, %, $ change meaning and are kept.
     return " ".join(s.casefold().split()).rstrip(".")
@@ -69,13 +80,15 @@ def canonicalize_options(
 # probability at those points directly, and we add them as exact CDF points ("anchors").
 
 _STATED_RE = re.compile(
-    r"Probability\s+(below the lower bound|above the upper bound|before today)\s*:\s*([0-9]*\.?[0-9]+)\s*%",
+    r"Probability\s+(below the lower bound|above the upper bound|before today|of exactly the lower bound|of exactly the upper bound)\s*:\s*([0-9]*\.?[0-9]+)\s*%",
     re.IGNORECASE,
 )
 _STATED_KEYS = {
     "below the lower bound": "below",
     "above the upper bound": "above",
     "before today": "past",
+    "of exactly the lower bound": "at_lower",   # POINT_MASS_QUESTION (bot/features.py)
+    "of exactly the upper bound": "at_upper",
 }
 ANCHOR_EPS = 1e-3  # keep anchors off exactly 0/1
 MIN_GAP = 1e-4  # library requires adjacent percentiles >= 5e-05 apart
@@ -254,8 +267,31 @@ def _hybrid_with_lumps(dists, question, tail_bounds, lumps, n_grid: int = 2001):
     declared += [(float(p), ref._cdf_location_to_nominal_location(float(x))) for p, x in zip(ps, ts)]
     if ref.open_upper_bound and b_bar > 0:
         declared.append((1.0 - b_bar, ref.upper_bound))
+    declared = _collapse_at_closed_bounds(declared, ref)
     percentiles = [Percentile(percentile=float(p), value=float(v)) for p, v in declared]
     return NumericDistribution.from_question(percentiles, question)
+
+
+def _collapse_at_closed_bounds(declared: list[tuple[float, float]], ref) -> list[tuple[float, float]]:
+    """The library moves every declared value within 1% of the range of a CLOSED bound onto
+    bound +/- that 1% and then reads the first such point, so many points packed there (a lump at
+    the bound) collapse to the smallest percentile. Keep only the point that carries the mass:
+    the last one near a closed lower bound, the first one near a closed upper bound."""
+    lo, hi = float(ref.lower_bound), float(ref.upper_bound)
+    rng = abs(hi - lo)
+    buf = 1 if rng > 100 else 0.01 * rng
+    out = list(declared)
+    if not ref.open_lower_bound:
+        near = [d for d in out if d[1] <= lo + buf]
+        if len(near) > 1:
+            keep = max(near, key=lambda d: d[0])
+            out = [d for d in out if d not in near or d is keep]
+    if not ref.open_upper_bound:
+        near = [d for d in out if d[1] >= hi - buf]
+        if len(near) > 1:
+            keep = min(near, key=lambda d: d[0])
+            out = [d for d in out if d not in near or d is keep]
+    return out
 
 
 def _hybrid_core(dists, question, tail_bounds, n_grid: int = 2001):
@@ -307,5 +343,6 @@ def _hybrid_core(dists, question, tail_bounds, n_grid: int = 2001):
     ]
     if ref.open_upper_bound and b_bar > 0:
         declared.append((1.0 - b_bar, ref.upper_bound))
+    declared = _collapse_at_closed_bounds(declared, ref)
     percentiles = [Percentile(percentile=float(p), value=float(v)) for p, v in declared]
     return NumericDistribution.from_question(percentiles, question)

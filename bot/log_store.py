@@ -13,6 +13,7 @@ from pathlib import Path
 
 from forecasting_tools import ForecastReport, NumericDistribution
 
+from bot.features import snapshot
 from bot.postprocess import to_jsonable
 
 logger = logging.getLogger(__name__)
@@ -79,6 +80,10 @@ def _question_record(bot, question, mode: str, report=None, error=None) -> dict:
     rec["dossier_prose_chars"] = {k: d.prose_chars for k, d in details.items()}  # before the cap
     rec["dossier_meta"] = {k: d.meta for k, d in details.items()}  # page fetch routes, redirects resolved
     rec["plan"] = getattr(bot, "plans", {}).get(pid)  # planner order, cruxes (with backers), raw replies
+    rec["features"] = snapshot()  # which switches were on (bot/features.py)
+    rec["fact_sheet"] = getattr(bot, "fact_sheets", {}).get(pid)  # computed from the resolution series, or why not
+    rec["checks"] = getattr(bot, "checks", {}).get(pid, [])  # sanity and disagreement checks
+    rec["marked_for_review"] = pid in getattr(bot, "review", set())
     return rec
 
 

@@ -12,3 +12,60 @@ Rules you must follow:
 - For any deadline ("before X", "by X", "on or after X"), state exactly which dates count, using the fine print. Count the days left from today.
 - Before giving any number, state its unit and scale (per day vs per month, millions vs raw count, percent vs fraction) and check it matches the question's unit.
 - Start from a base rate or reference class, then adjust for the specific evidence."""
+
+
+# ---- STATUS_QUO_PROCEDURE (bot/features.py) ----------------------------------------------
+# "Put extra weight on the status quo" pushed forecasters in opposite directions on the same
+# question (structural review, Mechanism 3). These replace it with steps every model runs alike.
+_SQ_STEP = "(b) The status quo outcome if nothing changed."
+_SQ_STEP_NEW = ("(b) The base rate for this exact window (how often outcomes like this happened over windows of "
+                "the same length), with its source; then the current state, and what would have to change for "
+                "each outcome.")
+_SQ_BINARY = ("You write your rationale remembering that good forecasters put extra weight on the status quo "
+              "outcome since the world changes slowly most of the time.")
+_SQ_MC = ("You write your rationale remembering that (1) good forecasters put extra weight on the status quo "
+          "outcome since the world changes slowly most of the time, and (2)")
+_SQ_NEW = ("You then list the evidence that moves you off the base rate, and in which direction, and move only as "
+           "far as that evidence justifies.")
+
+
+def status_quo_procedure(prompt: str) -> str:
+    prompt = prompt.replace(_SQ_STEP, _SQ_STEP_NEW)
+    prompt = prompt.replace(_SQ_BINARY, _SQ_NEW)
+    return prompt.replace(_SQ_MC, _SQ_NEW + " You remember that (2)")
+
+
+# ---- POINT_MASS_QUESTION (bot/features.py) ------------------------------------------------
+# Percentiles can't state a lump such as "40% chance of exactly zero". At a CLOSED bound the
+# forecaster is asked for it directly, and it is pinned just inside the bound.
+def _shown(question, which: str):
+    nominal = getattr(question, f"nominal_{which}_bound", None)
+    return nominal if nominal is not None else getattr(question, f"{which}_bound")
+
+
+def point_mass_prompt(question) -> tuple[str, str]:
+    explain, lines = [], []
+    unit = getattr(question, "unit_of_measure", "") or ""
+    if not question.open_lower_bound:
+        explain.append(f"- Probability of exactly the lower bound: the chance the outcome is exactly {_shown(question, 'lower')} "
+                       f"{unit}, if it can be. Write 0% if it can't.")
+        lines.append("Probability of exactly the lower bound: XX%")
+    if not question.open_upper_bound:
+        explain.append(f"- Probability of exactly the upper bound: the chance the outcome is exactly {_shown(question, 'upper')} "
+                       f"{unit}, if it can be. Write 0% if it can't.")
+        lines.append("Probability of exactly the upper bound: XX%")
+    return "\n".join(explain), "\n".join(lines)
+
+
+def point_mass_anchors(question, stated: dict) -> list[tuple[float, float]]:
+    """(cumulative probability, value) anchors for stated point masses at closed bounds, placed
+    just inside the bound so the CDF jumps there. A stated 0% adds nothing: it only says there is
+    no lump."""
+    lo, hi = float(question.lower_bound), float(question.upper_bound)
+    eps = 1e-6 * (hi - lo)
+    out = []
+    if not question.open_lower_bound and stated.get("at_lower", 0) > 0:
+        out.append((min(stated["at_lower"], 0.99), lo + eps))
+    if not question.open_upper_bound and stated.get("at_upper", 0) > 0:
+        out.append((max(1 - stated["at_upper"], 0.01), hi - eps))
+    return out

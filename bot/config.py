@@ -14,6 +14,7 @@ GEMINI_LITELLM = f"gemini/{GEMINI_MODEL}"         # name for litellm (reads GEMI
 CHEAP = "openrouter/openai/gpt-6-luna"            # output parser + research summarizer
 
 FORECAST_EFFORT = "high"           # report: high beat standard 8/8; xhigh ~ high
+PLANNER_EFFORT = "medium"          # the crux planners (bot/planner.py): a short list, not a forecast
 RESEARCH_EFFORT = "medium"         # Sol's effort while searching
 GEMINI_RESEARCH_THINKING = "low"   # Gemini thinking level while searching
 
@@ -65,10 +66,10 @@ def build_support_llm() -> GeneralLlm:
     return PacedLlm(model=CHEAP, interval_s=4.0, temperature=None, allowed_tries=1)
 
 
-def build_forecasters() -> dict[str, GeneralLlm]:
+def build_forecasters(effort: str = FORECAST_EFFORT) -> dict[str, GeneralLlm]:
     common = dict(temperature=None, timeout=FORECAST_TIMEOUT_S, allowed_tries=2)
     return {
-        "sol": GeneralLlm(model=SOL, reasoning={"effort": FORECAST_EFFORT}, **common),
-        "opus": GeneralLlm(model=OPUS, reasoning={"effort": FORECAST_EFFORT}, max_tokens=32_000, **common),
-        "gemini": GeneralLlm(model=GEMINI_LITELLM, reasoning_effort=FORECAST_EFFORT, **common),
+        "sol": GeneralLlm(model=SOL, reasoning={"effort": effort}, **common),
+        "opus": GeneralLlm(model=OPUS, reasoning={"effort": effort}, max_tokens=32_000, **common),
+        "gemini": GeneralLlm(model=GEMINI_LITELLM, reasoning_effort=effort, **common),
     }

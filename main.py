@@ -1,4 +1,5 @@
 import argparse
+from types import SimpleNamespace
 import asyncio
 import logging
 import os
@@ -44,24 +45,33 @@ from forecasting_tools import (
 from forecasting_tools.data_models.forecast_report import ResearchWithPredictions
 
 from bot import config as cfg
-from bot.cells import CURRENT_CELL, assign_cell, grid
-from bot.dossiers import build_dossiers, combine_dossiers, source_flags
+from bot.cells import CURRENT_CELL, grid
+from bot import features
+from bot.checks import disagreement_pass, sanity_pass
+from bot.dossiers import SOURCES, build_dossiers, combine_dossiers, source_flags
+from bot.fact_sheet import build_fact_sheet
 from bot.log_store import write_question_log, write_run_log
 from bot.postprocess import (
     aggregate_binary,
     canonicalize_options,
+    _collapse_at_closed_bounds,
+    geometric_mc,
     hybrid_quantile_average,
     parse_stated_probabilities,
     pin_percentiles,
     to_jsonable,
 )
 from bot.planner import plan_cruxes
-from bot.prompt_rules import forecast_rules
+from bot.prompt_rules import forecast_rules, point_mass_anchors, point_mass_prompt, status_quo_procedure
 from bot.sources import nest_headings
 from bot.test_selection import select_test_question
 
 dotenv.load_dotenv()
 logger = logging.getLogger(__name__)
+
+
+async def _none():
+    return None
 
 
 class FallTemplateBot2026(ForecastBot):
@@ -816,14 +826,26 @@ class ThreeByThreeBot(FallTemplateBot2026):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.forecasters = cfg.build_forecasters()
+        self.planners = None  # set to cfg.build_forecasters(cfg.PLANNER_EFFORT) when run; tests use the forecasters
         self.dossiers: dict[int, dict[str, str]] = {}  # what the forecasters read
         self.dossier_details: dict[int, dict] = {}  # Dossier objects: raw text, sources, prose length
         self.plans: dict[int, dict | None] = {}  # planner cruxes per question (bot/planner.py)
+        self.fact_sheets: dict[int, dict | None] = {}  # computed fact sheet (bot/fact_sheet.py)
+        self.checks: dict[int, list[dict]] = {}  # sanity and disagreement check results (bot/checks.py)
+        self.review: set[int] = set()  # questions a check marked for a human look
+        self.mc_raw_sums: dict[tuple[int, str], float] = {}  # MC probabilities' sum before cleanup
         self.dossier_errors: dict[int, dict[str, str]] = {}
         self.dossier_flags: dict[int, dict[str, dict]] = {}
         self.members: dict[int, list[dict]] = {}
         self.log_mode: str | None = None  # set to the run mode to log each question as it finishes
         self.logged_urls: set[str] = set()
+
+    @property
+    def expected_total_predictions(self) -> int:
+        # The library's minimum-success rule (required_successful_predictions x this) must count
+        # forecasts per question as they really are: 3 in the 1x3, 9 in the 3x3.
+        return self.research_reports_per_question * (len(cfg.MODELS) if features.on("ONE_BY_THREE")
+                                                     else self.predictions_per_research_report)
 
     # ---- log each question as soon as it is posted (or fails), not at the end of the run ----
     async def _run_individual_question(self, question):
@@ -837,70 +859,107 @@ class ThreeByThreeBot(FallTemplateBot2026):
             write_question_log(self, question, self.log_mode, report=report)
         return report
 
-    # ---- research: build all three dossiers once per question ----
+    # ---- research: plan, fact sheet and dossiers, once per question ----
     async def run_research(self, question: MetaculusQuestion) -> str:
-        async with self._concurrency_limiter:
-            plan = await plan_cruxes(question, self.forecasters) if cfg.use_planner() else None
-            details, errors = await build_dossiers(question, (plan or {}).get("cruxes"))
         pid = question.id_of_post
+        async with self._concurrency_limiter:
+            planning = plan_cruxes(question, self.planners or self.forecasters) if cfg.use_planner() else _none()
+            sheet_task = build_fact_sheet(question) if features.on("FACT_SHEET") else _none()
+            plan, sheet = await asyncio.gather(planning, sheet_task)
+            details, errors = await build_dossiers(question, (plan or {}).get("cruxes"))
         self.plans[pid] = plan
+        self.fact_sheets[pid] = sheet
         dossiers = {k: d.for_forecasters() for k, d in details.items()}  # [n] markers, no URLs
         self.dossiers[pid] = dossiers
         self.dossier_details[pid] = details
         self.dossier_errors[pid] = errors
         self.dossier_flags[pid] = {k: source_flags(d.raw) for k, d in details.items()}  # raw keeps the URLs
         self.members.setdefault(pid, [])
+        self.checks.setdefault(pid, [])
         if not dossiers:
             raise RuntimeError(f"All three research dossiers failed: {errors}")
         notepad = await self._get_notepad(question)
         notepad.note_entries["dossiers"] = dossiers
-        notepad.note_entries["next_cell"] = 0
-        return combine_dossiers({k: d.for_comment() for k, d in details.items()}, errors)  # full URLs
+        notepad.note_entries["grid"] = grid(list(dossiers), seed=f"{pid}:{os.getenv('GITHUB_RUN_ID', 'local')}")
+        research = combine_dossiers({k: d.for_comment() for k, d in details.items()}, errors)  # full URLs
+        if sheet and sheet.get("text"):
+            research = "## Fact sheet (computed in code)\n" + nest_headings(sheet["text"], 3) + "\n\n" + research
+        return research
 
-    # ---- run one forecast per cell of the grid (9, or 6/3 if dossiers failed) ----
+    def _cell_input(self, question, cell, notes: list[str]) -> str:
+        """What one forecaster reads: the fact sheet, then its dossier (3x3) or all dossiers in its
+        order (1x3), then any reviewer notes or follow-up research."""
+        pid = question.id_of_post
+        dossiers = self.dossiers[pid]
+        sheet = (self.fact_sheets.get(pid) or {}).get("text")
+        parts = []
+        if sheet:
+            parts.append("## Fact sheet (computed in code from the resolution source; check it against the raw rows shown)\n"
+                         + nest_headings(sheet, 3))
+        if cell.order:
+            parts.append(f"Three research assistants each wrote a dossier. Read all {len(cell.order)}; "
+                         "where they disagree, say which you trust and why.")
+            parts += [f"## Dossier {d}: {SOURCES[d][0]}\n{nest_headings(dossiers[d], 3)}" for d in cell.order]
+        else:
+            parts.append(dossiers[cell.dossier])
+        parts += notes
+        return "\n\n".join(parts)
+
+    # ---- run one forecast per cell, then the checks ----
     async def _research_and_make_predictions(self, question):
-        # Same as the library's version, except the number of forecasts follows the grid.
         notepad = await self._get_notepad(question)
         notepad.total_research_reports_attempted += 1
         research = await self.run_research(question)
         summary_report = await self.summarize_research(question, research)
-        n = len(grid(list(notepad.note_entries["dossiers"])))
-        tasks = [self._make_prediction(question, research) for _ in range(n)]
-        valid, errors, exception_group = await self._gather_results_and_exceptions(tasks)
+        cells = notepad.note_entries["grid"]
+        runs = await asyncio.gather(*[self._forecast_cell(question, c) for c in cells], return_exceptions=True)
+        if features.on("SANITY_CHECKS"):
+            runs = await sanity_pass(self, question, cells, runs)
+        if features.on("DISAGREEMENT_CHECK") and features.on("ONE_BY_THREE"):
+            runs = await disagreement_pass(self, question, cells, runs)
+        valid = [r[1] for r in runs if not isinstance(r, BaseException) and r is not None]
+        errors = [f"{type(r).__name__}: {r}" for r in runs if isinstance(r, BaseException)]
         if errors:
             logger.warning(f"Encountered errors while predicting: {errors}")
         if not valid:
-            assert exception_group, "Exception group should not be None"
-            self._reraise_exception_with_prepended_message(
-                exception_group, "Error while running research and predictions"
-            )
+            excs = [r for r in runs if isinstance(r, BaseException)] or [RuntimeError("every forecast was dropped")]
+            raise ExceptionGroup(f"Error while running research and predictions: {errors}", excs)
         return ResearchWithPredictions(
             research_report=research, summary_report=summary_report,
             errors=errors, predictions=valid,
         )
 
-    # ---- route each forecast to its (dossier, model) cell ----
-    async def _make_prediction(self, question, research):
-        if CURRENT_CELL.get() is not None:  # nested call (conditional sub-question): keep the cell
-            return await super()._make_prediction(question, research)
-        notepad = await self._get_notepad(question)
-        k = notepad.note_entries["next_cell"]  # no await between read and write, so this is race-free
-        notepad.note_entries["next_cell"] = k + 1
-        dossiers = notepad.note_entries["dossiers"]
-        cell = assign_cell(k, list(dossiers))
-        record = {"cell": cell.label, "dossier": cell.dossier, "model": cell.model, "ok": False}
-        self.members[question.id_of_post].append(record)
+    async def _forecast_cell(self, question, cell, notes: list[str] | None = None, record: dict | None = None):
+        """One forecast. Returns (record, prediction). With `record`, this is a redo: the previous
+        attempt moves into record["history"] and the record is updated in place."""
+        notes = notes or []
+        if record is None:
+            record = {"cell": cell.label, "dossier": cell.dossier, "model": cell.model, "ok": False}
+            if cell.order:
+                record["dossier_order"] = list(cell.order)
+            self.members[question.id_of_post].append(record)
+        else:
+            prev = {k: record.get(k) for k in ("ok", "value", "reasoning", "error", "flag") if k in record}
+            record.setdefault("history", []).append(prev)
+            for k in ("value", "reasoning", "error", "flag"):
+                record.pop(k, None)
+            record["ok"] = False
+            record["notes"] = notes
         token = CURRENT_CELL.set(cell)
         try:
-            pred = await super()._make_prediction(question, dossiers[cell.dossier])
+            pred = await super()._make_prediction(question, self._cell_input(question, cell, notes))
             record.update(ok=True, value=to_jsonable(pred.prediction_value), reasoning=pred.reasoning)
             # The comment gets nested headings (repo TODO #1); the log above keeps the raw text.
-            return pred.model_copy(update={"reasoning": f"[cell {cell.label}]\n{nest_headings(pred.reasoning, 3)}"})
+            return record, pred.model_copy(update={"reasoning": f"[cell {cell.label}]\n{nest_headings(pred.reasoning, 3)}"})
         except Exception as e:
             record["error"] = f"{type(e).__name__}: {e}"[:500]
             raise
         finally:
             CURRENT_CELL.reset(token)
+
+    async def _make_prediction(self, question, research):
+        # Only nested calls (conditional sub-questions) arrive here; they keep the current cell.
+        return await super()._make_prediction(question, research)
 
     def _create_resolved_question_parsing_message(self) -> str:
         # The template refused to parse forecasts whose reasoning says the outcome looks decided.
@@ -913,9 +972,56 @@ class ThreeByThreeBot(FallTemplateBot2026):
             return self.forecasters[cell.model]
         return super().get_llm(purpose, guarantee_type)
 
+    # ---- prompt switches (bot/features.py) ----
+    async def _binary_prompt_to_forecast(self, question, prompt):
+        if features.on("STATUS_QUO_PROCEDURE"):
+            prompt = status_quo_procedure(prompt)
+        return await super()._binary_prompt_to_forecast(question, prompt)
+
+    def _stated_probability_prompt(self, question):
+        instructions, lines = super()._stated_probability_prompt(question)
+        if not features.on("POINT_MASS_QUESTION") or isinstance(question, DateQuestion):
+            return instructions, lines
+        extra_explain, extra_lines = point_mass_prompt(question)
+        if not extra_lines:
+            return instructions, lines
+        if not instructions:
+            instructions = ("After the percentiles, also state these probabilities directly. They set the forecast "
+                            "exactly at those points, so make them agree with your percentiles.")
+        return instructions + "\n" + extra_explain, (lines + "\n" + extra_lines).strip()
+
+    def _pin_to_stated_probabilities(self, question, percentile_list, reasoning):
+        kept = self._collapse_bound_points(question, super()._pin_to_stated_probabilities(question, percentile_list, reasoning))
+        if not features.on("POINT_MASS_QUESTION") or isinstance(question, DateQuestion):
+            return kept
+        anchors = point_mass_anchors(question, parse_stated_probabilities(reasoning))
+        if not anchors:
+            return kept
+        lo, hi = self._bounds_as_floats(question)
+        merged, _, contradicting = pin_percentiles(
+            [(x.percentile, x.value) for x in kept], anchors, lower=lo, upper=hi,
+            open_lower=question.open_lower_bound, open_upper=question.open_upper_bound)
+        if contradicting:
+            logger.warning(f"{question.page_url}: dropped {len(contradicting)} percentile(s) that contradict a stated point mass")
+        return self._collapse_bound_points(question, [Percentile(percentile=p, value=v) for p, v in merged])
+
+    def _collapse_bound_points(self, question, percentiles):
+        """Several percentiles within 1% of a closed bound: keep the one carrying the mass (see
+        _collapse_at_closed_bounds). Acts only when that happens; Tier 1."""
+        lo, hi = self._bounds_as_floats(question)
+        ref = SimpleNamespace(lower_bound=lo, upper_bound=hi, open_lower_bound=question.open_lower_bound,
+                              open_upper_bound=question.open_upper_bound)
+        pts = _collapse_at_closed_bounds([(x.percentile, x.value) for x in percentiles], ref)
+        return [Percentile(percentile=p, value=v) for p, v in pts]
+
     # ---- output cleanup ----
     async def _multiple_choice_prompt_to_forecast(self, question, prompt):
+        if features.on("STATUS_QUO_PROCEDURE"):
+            prompt = status_quo_procedure(prompt)
         pred = await super()._multiple_choice_prompt_to_forecast(question, prompt)
+        cell = CURRENT_CELL.get()
+        if cell is not None:
+            self.mc_raw_sums[(question.id_of_post, cell.label)] = sum(o.probability for o in pred.prediction_value.predicted_options)
         fixed = canonicalize_options(pred.prediction_value, question.options, cfg.MC_FLOOR)
         return pred.model_copy(update={"prediction_value": fixed})
 
@@ -929,6 +1035,8 @@ class ThreeByThreeBot(FallTemplateBot2026):
                 return hybrid_quantile_average(predictions, question, cfg.LOGODDS_CELL_BOUNDS)
             except Exception as e:  # never lose a forecast to the aggregator: fall back to the median CDF
                 logger.warning(f"{question.page_url}: hybrid aggregation failed ({e}); using median CDF")
+        if isinstance(question, MultipleChoiceQuestion) and features.on("MC_GEOMETRIC"):
+            return geometric_mc(predictions, question.options, cfg.MC_FLOOR)
         return await super()._aggregate_predictions(predictions, question)
 
 
@@ -990,6 +1098,7 @@ if __name__ == "__main__":
         },
     )
     template_bot.log_mode = run_mode  # write each question's log as soon as it finishes
+    template_bot.planners = cfg.build_forecasters(cfg.PLANNER_EFFORT)
     if run_mode == "rerun":  # e.g. "rerun@rerun-old": tells the two bots' logs apart
         template_bot.log_mode = f"rerun@{os.getenv('GITHUB_REF_NAME', 'local')}"
 

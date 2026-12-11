@@ -138,6 +138,33 @@ async def dossier_sol(q: MetaculusQuestion, cruxes=None) -> str:
     return await llm.invoke(research_prompt(q, cruxes, "A"))
 
 
+def _sol_searcher() -> GeneralLlm:
+    return GeneralLlm(
+        model=cfg.SOL, temperature=None, timeout=cfg.RESEARCH_TIMEOUT_S, allowed_tries=1,
+        plugins=[{"id": "web", "engine": "native", "max_results": 10, "exclude_domains": cfg.EXCLUDED_DOMAINS}],
+        web_search_options={"search_context_size": "medium"},
+        reasoning={"effort": cfg.RESEARCH_EFFORT},
+    )
+
+
+async def followup_research(q: MetaculusQuestion, research_question: str) -> str:
+    """One targeted search on a factual point the forecasters disagreed about (bot/checks.py).
+    Returned without URLs, like the dossiers the forecasters read."""
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    prompt = clean_indents(f"""
+        You are a research assistant for a professional forecaster. Today is {today} (UTC).
+        Do NOT give a probability or a forecast. Do NOT use or cite metaculus.com.
+        Forecasting question: {q.question_text}
+        Resolution criteria: {q.resolution_criteria}
+
+        The forecasters disagree on a factual point. Answer this research question as precisely
+        as you can, with dates and sources. If the answer can't be found, say so plainly:
+        {research_question}
+        """)
+    text = await _sol_searcher().invoke(prompt)
+    return finish_dossier(text).for_forecasters()
+
+
 # ---- B: Gemini grounded -----------------------------------------------------
 _client: genai.Client | None = None
 
@@ -305,30 +332,42 @@ def page_shape(text: str, kept: str) -> dict:
             "tabular": _looks_tabular(lines), "kept": kept}
 
 
-def _fetch_page(url: str) -> tuple[str, str, dict]:
-    """Returns (text, how, shape): how is 'jina' or 'direct'; shape describes the page before
-    trimming (see page_shape). Raises if both routes fail.
-    Jina Reader first, exactly as before; a direct request from the runner if Jina errors
-    or returns a block screen or a page of navigation links."""
-    jina_error = None
-    try:
-        r = requests.get(f"https://r.jina.ai/{url}", timeout=30)
-        r.raise_for_status()
-        if not _unusable(r.text):
-            return _keep_recent(r.text, cfg.PAGE_CHARS), "jina", _shape_after(r.text)
-        jina_error = "unusable page"
-    except Exception as e:  # noqa: BLE001
-        jina_error = type(e).__name__
-    try:
-        r = requests.get(url, timeout=30, headers={"User-Agent": BROWSER_UA, "Accept": "*/*"})
-        r.raise_for_status()
-    except Exception as e:  # noqa: BLE001
-        raise RuntimeError(f"jina: {jina_error}; direct: {type(e).__name__}") from e
+def _fetch_direct(url: str) -> str:
+    r = requests.get(url, timeout=30, headers={"User-Agent": BROWSER_UA, "Accept": "*/*"})
+    r.raise_for_status()
     ctype = r.headers.get("Content-Type", "").lower()
     text = _html_to_text(r.text) if "html" in ctype else r.text
     if _unusable(text) and "html" in ctype:
-        raise RuntimeError(f"jina: {jina_error}; direct: unusable page")
-    return _keep_recent(text, cfg.PAGE_CHARS), "direct", _shape_after(text)
+        raise RuntimeError("unusable page")
+    return text
+
+
+def _fetch_raw(url: str, direct_first: bool = False) -> tuple[str, str]:
+    """The whole page as text, untrimmed: (text, how). Jina Reader first, then a direct request
+    from the runner if Jina errors or returns a block screen or a page of navigation links.
+    direct_first (for data downloads such as CSV files) reverses the order."""
+    def jina() -> str:
+        r = requests.get(f"https://r.jina.ai/{url}", timeout=30)
+        r.raise_for_status()
+        if _unusable(r.text):
+            raise RuntimeError("unusable page")
+        return r.text
+
+    routes = [("direct", _fetch_direct), ("jina", jina)] if direct_first else [("jina", jina), ("direct", _fetch_direct)]
+    errors = []
+    for how, fn in routes:
+        try:
+            return (fn(url) if how == "direct" else fn()), how
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"{how}: {'unusable page' if str(e) == 'unusable page' else type(e).__name__}")
+    raise RuntimeError("; ".join(errors))
+
+
+def _fetch_page(url: str) -> tuple[str, str, dict]:
+    """Returns (text, how, shape): how is 'jina' or 'direct'; shape describes the page before
+    trimming (see page_shape). Raises if both routes fail."""
+    text, how = _fetch_raw(url)
+    return _keep_recent(text, cfg.PAGE_CHARS), how, _shape_after(text)
 
 
 class SourceDisabled(RuntimeError):
