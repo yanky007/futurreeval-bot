@@ -78,6 +78,7 @@ def test_one_family_failing_still_submits(monkeypatch):
 def test_log_written(monkeypatch, tmp_path):
     import json
     from bot.log_store import write_run_log
+    monkeypatch.delenv("GITHUB_SHA", raising=False)  # CI sets it; the log should then say "local"
     bot = make_bot(monkeypatch, {"sol": 30, "opus": 40, "gemini": 50})
     reports = asyncio.run(bot.forecast_questions([question()], return_exceptions=True))
     monkeypatch.chdir(tmp_path)
