@@ -28,6 +28,11 @@ MODELS = ("sol", "opus", "gemini")
 ASKNEWS_IN_TESTS = False
 
 
+def use_planner() -> bool:
+    """Read at call time. PLANNER=false skips the crux planner (bot/planner.py)."""
+    return os.getenv("PLANNER", "true").strip().lower() != "false"
+
+
 def use_asknews() -> bool:
     """Read at call time. USE_ASKNEWS=false switches AskNews off; test modes set it."""
     return os.getenv("USE_ASKNEWS", "true").strip().lower() != "false"

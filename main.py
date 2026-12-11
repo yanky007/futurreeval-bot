@@ -55,6 +55,7 @@ from bot.postprocess import (
     pin_percentiles,
     to_jsonable,
 )
+from bot.planner import plan_cruxes
 from bot.prompt_rules import forecast_rules
 from bot.sources import nest_headings
 from bot.test_selection import select_test_question
@@ -816,7 +817,8 @@ class ThreeByThreeBot(FallTemplateBot2026):
         super().__init__(*args, **kwargs)
         self.forecasters = cfg.build_forecasters()
         self.dossiers: dict[int, dict[str, str]] = {}  # what the forecasters read
-        self.dossier_details: dict[int, dict] = {}  # Dossier objects: raw text, sources, prose length
+        self.dossier_details: dict[int, dict] = {}
+        self.plans: dict[int, dict | None] = {}  # planner cruxes per question (bot/planner.py)  # Dossier objects: raw text, sources, prose length
         self.dossier_errors: dict[int, dict[str, str]] = {}
         self.dossier_flags: dict[int, dict[str, dict]] = {}
         self.members: dict[int, list[dict]] = {}
@@ -838,8 +840,10 @@ class ThreeByThreeBot(FallTemplateBot2026):
     # ---- research: build all three dossiers once per question ----
     async def run_research(self, question: MetaculusQuestion) -> str:
         async with self._concurrency_limiter:
-            details, errors = await build_dossiers(question)
+            plan = await plan_cruxes(question, self.forecasters) if cfg.use_planner() else None
+            details, errors = await build_dossiers(question, (plan or {}).get("cruxes"))
         pid = question.id_of_post
+        self.plans[pid] = plan
         dossiers = {k: d.for_forecasters() for k, d in details.items()}  # [n] markers, no URLs
         self.dossiers[pid] = dossiers
         self.dossier_details[pid] = details

@@ -10,6 +10,12 @@ from bot.postprocess import logodds_mean
 from forecasting_tools import BinaryPrediction, BinaryQuestion
 
 
+@pytest.fixture(autouse=True)
+def _no_planner(monkeypatch):
+    """These tests are about forecasting; the planner has its own tests below and in test_planner.py."""
+    monkeypatch.setenv("PLANNER", "false")
+
+
 class FakeLlm:
     def __init__(self, p):
         self.p = p
@@ -29,7 +35,7 @@ def _d(text):
     return finish_dossier(text)
 
 
-async def fake_dossiers(q):
+async def fake_dossiers(q, cruxes=None):
     return {"A": _d("dossier A"), "B": _d("dossier B"), "C": _d("dossier C")}, {}
 
 
@@ -95,7 +101,7 @@ def test_log_written(monkeypatch, tmp_path):
 def test_failed_dossier_c_runs_six_cells(monkeypatch, tmp_path):
     import json
 
-    async def no_c(q):
+    async def no_c(q, cruxes=None):
         return ({"A": _d("dossier A cites polymarket.com"), "B": _d("dossier B")},
                 {"C": "SourceDisabled: AskNews disabled"})
 
@@ -211,3 +217,37 @@ def test_each_question_logged_when_it_finishes(monkeypatch, tmp_path):
     # The end-of-run safety net doesn't duplicate them.
     write_run_log(bot, reports, "dry_run")
     assert len(list((tmp_path / "logs").rglob("*.json"))) == 2
+
+
+class PlannerAwareLlm(FakeLlm):
+    async def invoke(self, prompt):
+        if "You are planning the research" in prompt:
+            if "CRUX:" in prompt and "Other planners" not in prompt:
+                return "CRUX: When is the next scheduled vote?\nCRUX: What did the last poll show?"
+            return "ENDORSE: 1\nADD: Has the deadline moved?"
+        return await super().invoke(prompt)
+
+
+def test_planner_cruxes_reach_researchers_and_log(monkeypatch, tmp_path):
+    import json
+    from bot.log_store import write_run_log
+    monkeypatch.setenv("PLANNER", "true")
+    seen = {}
+
+    async def dossiers_seeing_cruxes(q, cruxes=None):
+        seen["cruxes"] = cruxes
+        return await fake_dossiers(q)
+
+    bot = make_bot(monkeypatch, {"sol": 30, "opus": 40, "gemini": 50})
+    monkeypatch.setattr(main, "build_dossiers", dossiers_seeing_cruxes)
+    bot.forecasters = {m: PlannerAwareLlm(p) for m, p in {"sol": 30, "opus": 40, "gemini": 50}.items()}
+    reports = asyncio.run(bot.forecast_questions([question()], return_exceptions=True))
+    texts = [c["text"] for c in seen["cruxes"]]
+    assert texts[0] == "When is the next scheduled vote?"  # backed by all three planners
+    assert set(texts) == {"When is the next scheduled vote?", "What did the last poll show?",
+                          "Has the deadline moved?"}
+    monkeypatch.chdir(tmp_path)
+    write_run_log(bot, reports, "dry_run")
+    rec = json.loads(next((tmp_path / "logs").rglob("*.json")).read_text())
+    assert rec["plan"]["order"] == ["sol", "opus", "gemini"]  # post 123: 123 % 3 == 0, Sol plans first
+    assert rec["plan"]["cruxes"][0]["backed_by"] == ["sol", "opus", "gemini"]

@@ -20,6 +20,7 @@ from google import genai
 from google.genai import types
 
 from bot import config as cfg
+from bot.planner import crux_section
 from bot.sources import format_sources, nest_headings, normalize_url, split_sources
 
 URL_RE = re.compile(r"https?://[^\s)\]>\"'<]+")
@@ -49,9 +50,11 @@ class Dossier:
         return "\n\n".join(x for x in (self.prose, format_sources(self.sources, with_urls=True)) if x)
 
 
-def research_prompt(q: MetaculusQuestion) -> str:
+def research_prompt(q: MetaculusQuestion, cruxes: list[dict] | None = None) -> str:
+    """The prompt every researcher answers. With planner cruxes, a section 7 lists them and
+    Sources becomes 8; without, the prompt is exactly as before."""
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    return clean_indents(
+    base = clean_indents(
         f"""
         You are a research assistant for a professional forecaster. Today is {today} (UTC).
         Do NOT give a probability or a forecast. Gather and organize evidence only.
@@ -74,10 +77,15 @@ def research_prompt(q: MetaculusQuestion) -> str:
         State units explicitly for every number.
         """
     )
+    section = crux_section(cruxes or [])
+    if not section:
+        return base
+    return base.replace("7. Sources: a list of URLs with publication dates.",
+                        section + "\n8. Sources: a list of URLs with publication dates.")
 
 
 # ---- A: Sol native search ---------------------------------------------------
-async def dossier_sol(q: MetaculusQuestion) -> str:
+async def dossier_sol(q: MetaculusQuestion, cruxes=None) -> str:
     llm = GeneralLlm(
         model=cfg.SOL,
         temperature=None,
@@ -90,7 +98,7 @@ async def dossier_sol(q: MetaculusQuestion) -> str:
         web_search_options={"search_context_size": "medium"},
         reasoning={"effort": cfg.RESEARCH_EFFORT},
     )
-    return await llm.invoke(research_prompt(q))
+    return await llm.invoke(research_prompt(q, cruxes))
 
 
 # ---- B: Gemini grounded -----------------------------------------------------
@@ -104,10 +112,10 @@ def _gemini() -> genai.Client:
     return _client
 
 
-async def dossier_gemini(q: MetaculusQuestion) -> str:
+async def dossier_gemini(q: MetaculusQuestion, cruxes=None) -> str:
     resp = await _gemini().aio.models.generate_content(
         model=cfg.GEMINI_MODEL,
-        contents=research_prompt(q),
+        contents=research_prompt(q, cruxes),
         config=types.GenerateContentConfig(
             tools=[
                 # No domain filter: exclude_domains is Vertex-only and the Developer API rejects it.
@@ -307,7 +315,7 @@ async def _latest_news(query: str) -> tuple[str, list[dict]]:
     return "Here are the relevant news articles:\n\n" + s._format_articles(articles), known
 
 
-async def dossier_asknews(q: MetaculusQuestion) -> str:
+async def dossier_asknews(q: MetaculusQuestion, cruxes=None) -> str:
     if not cfg.use_asknews():
         raise SourceDisabled("AskNews disabled (USE_ASKNEWS=false)")
     news, known = await _latest_news(q.question_text)
@@ -330,7 +338,7 @@ async def dossier_asknews(q: MetaculusQuestion) -> str:
         reasoning_effort="low",
     )
     prompt = (
-        research_prompt(q)
+        research_prompt(q, cruxes)
         + "\n\nBuild the dossier using ONLY the material below. Do not add outside facts.\n\n"
         + raw[: cfg.RAW_CHARS]
     )
@@ -352,11 +360,12 @@ def finish_dossier(res: "RawDossier | str") -> Dossier:
                    prose_chars=len(prose), meta=raw.meta)
 
 
-async def build_dossiers(q: MetaculusQuestion) -> tuple[dict[str, Dossier], dict[str, str]]:
+async def build_dossiers(q: MetaculusQuestion, cruxes: list[dict] | None = None
+                        ) -> tuple[dict[str, Dossier], dict[str, str]]:
     """Returns (dossiers that succeeded, errors for the ones that failed)."""
     keys = list(SOURCES)
     results = await asyncio.gather(
-        *[asyncio.wait_for(SOURCES[k][1](q), timeout=cfg.RESEARCH_TIMEOUT_S + 30) for k in keys],
+        *[asyncio.wait_for(SOURCES[k][1](q, cruxes), timeout=cfg.RESEARCH_TIMEOUT_S + 30) for k in keys],
         return_exceptions=True,
     )
     dossiers, errors = {}, {}
