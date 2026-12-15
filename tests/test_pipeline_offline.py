@@ -35,7 +35,7 @@ def _d(text):
     return finish_dossier(text)
 
 
-async def fake_dossiers(q, cruxes=None):
+async def fake_dossiers(q, cruxes=None, target=""):
     return {"A": _d("dossier A"), "B": _d("dossier B"), "C": _d("dossier C")}, {}
 
 
@@ -101,7 +101,7 @@ def test_log_written(monkeypatch, tmp_path):
 def test_failed_dossier_c_runs_six_cells(monkeypatch, tmp_path):
     import json
 
-    async def no_c(q, cruxes=None):
+    async def no_c(q, cruxes=None, target=""):
         return ({"A": _d("dossier A cites polymarket.com"), "B": _d("dossier B")},
                 {"C": "SourceDisabled: AskNews disabled"})
 
@@ -144,6 +144,7 @@ async def fake_date_structure_output(text, output_type, **kwargs):
 
 
 def test_date_question_pinned_to_stated_probabilities(monkeypatch, tmp_path):
+    monkeypatch.setenv("STATUS_QUO_PROCEDURE", "true")
     now = datetime.now(timezone.utc)
     lo, hi = now - timedelta(days=1640), now + timedelta(days=184)  # range mostly in the past
     d = lambda days: (now + timedelta(days=days)).date().isoformat()
@@ -167,6 +168,7 @@ def test_date_question_pinned_to_stated_probabilities(monkeypatch, tmp_path):
     report = asyncio.run(bot.forecast_questions([q]))[0]
 
     prompt = fakes["opus"].prompts[0]
+    assert "strongest evidence against" in prompt and "main assumption" in prompt
     assert "Percentile 1: YYYY-MM-DD" in prompt and "Percentile 99: YYYY-MM-DD" in prompt
     assert "Probability before today: XX%" in prompt and "Probability above the upper bound: XX%" in prompt
     assert "Probability below the lower bound" not in prompt  # lower bound is closed
@@ -184,6 +186,8 @@ def test_date_question_pinned_to_stated_probabilities(monkeypatch, tmp_path):
     rec = json.loads(next((tmp_path / "logs").rglob("321_*.json")).read_text())
     submitted = [x.percentile for x in report.prediction.get_cdf()]
     assert [x["p"] for x in rec["forecast"]] == submitted and len(submitted) == 201
+    from scripts.replay import replay
+    assert replay(rec)["diff"] < 1e-9
 
 
 # ---- each question is logged as soon as it finishes, including failures ----
@@ -234,7 +238,7 @@ def test_planner_cruxes_reach_researchers_and_log(monkeypatch, tmp_path):
     monkeypatch.setenv("PLANNER", "true")
     seen = {}
 
-    async def dossiers_seeing_cruxes(q, cruxes=None):
+    async def dossiers_seeing_cruxes(q, cruxes=None, target=""):
         seen["cruxes"] = cruxes
         return await fake_dossiers(q)
 

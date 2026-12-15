@@ -199,77 +199,8 @@ def find_lumps(dists, question=None) -> list[tuple[float, float]]:
 
 
 def hybrid_quantile_average(dists, question, tail_bounds, n_grid: int = 2001):
-    """Aggregate member NumericDistributions (see _hybrid_core).
-
-    Point masses get the same treatment as the open-bound tails: when any member declares one
-    (find_lumps), each member's mass in that window is pooled by mean of log-odds and the rest of
-    the distribution is quantile-averaged. Quantile averaging alone shrinks a lump toward its
-    smallest member (snow question 46275: 15% submitted, ~22% pooled). With no lump the result
-    is exactly _hybrid_core's."""
-    lumps = find_lumps(dists, question)
-    if not lumps:
-        return _hybrid_core(dists, question, tail_bounds, n_grid)
-    return _hybrid_with_lumps(dists, question, tail_bounds, lumps, n_grid)
-
-
-def _hybrid_with_lumps(dists, question, tail_bounds, lumps, n_grid: int = 2001):
-    from forecasting_tools import NumericDistribution, Percentile
-
-    ref = dists[0]
-    edges = sorted({e for w in lumps for e in w})
-    t = np.unique(np.concatenate([np.linspace(0.0, 1.0, n_grid), edges]))
-    F = np.array([[d._get_cdf_at(x) for x in t] for d in dists], dtype=float)
-    F = np.clip(np.maximum.accumulate(F, axis=1), 0.0, 1.0)
-
-    a_bar = logodds_mean(list(F[:, 0]), tail_bounds) if ref.open_lower_bound else 0.0
-    b_bar = logodds_mean(list(1.0 - F[:, -1]), tail_bounds) if ref.open_upper_bound else 0.0
-    idx = [(int(np.searchsorted(t, lo)), int(np.searchsorted(t, hi))) for lo, hi in lumps]
-    lump_mass = [logodds_mean(list(F[:, j] - F[:, i]), tail_bounds) for i, j in idx]
-    total = a_bar + b_bar + sum(lump_mass)
-    if total > 0.99:
-        s = 0.99 / total
-        a_bar, b_bar, lump_mass = a_bar * s, b_bar * s, [m * s for m in lump_mass]
-    rest = 1.0 - a_bar - b_bar - sum(lump_mass)
-
-    # Each member with its lump-window increments removed: flat across the windows.
-    inside = np.zeros_like(t, dtype=bool)
-    for i, j in idx:
-        inside[i + 1: j + 1] = True
-    dF = np.diff(F, axis=1)
-    dF[:, inside[1:]] = 0.0
-    R = np.concatenate([np.zeros((len(dists), 1)), np.cumsum(dF, axis=1)], axis=1)
-    mass = R[:, -1]
-    keep = mass > 1e-6
-    if not keep.any():  # every member is all lump: the windows carry the whole range
-        rest_cdf = np.zeros_like(t)
-    else:
-        G = R[keep] / mass[keep, None]
-        G = (G + 1e-9 * t) / (1.0 + 1e-9)
-        u = np.linspace(0.0, 1.0, 4001)
-        q_bar = np.mean([np.interp(u, g, t) for g in G], axis=0)
-        rest_cdf = np.interp(t, q_bar, u)
-
-    H = a_bar + rest * rest_cdf
-    for (lo, hi), m in zip(lumps, lump_mass):
-        H = H + m * np.clip((t - lo) / max(hi - lo, 1e-12), 0.0, 1.0)
-    H = np.maximum.accumulate(H)
-
-    lo_p, hi_p = float(H[0]), float(H[-1])
-    n = int(min(99, (hi_p - lo_p) / 1e-4 - 1))
-    if n < 2:
-        raise ValueError(f"Too little in-range mass to aggregate ({hi_p - lo_p:.2e})")
-    ps = lo_p + (hi_p - lo_p) * np.arange(1, n + 1) / (n + 1)
-    Hs = H + 1e-12 * np.arange(len(H))  # strictly increasing for inversion
-    ts = np.interp(ps, Hs, t)
-    declared: list[tuple[float, float]] = []
-    if ref.open_lower_bound and a_bar > 0:
-        declared.append((a_bar, ref.lower_bound))
-    declared += [(float(p), ref._cdf_location_to_nominal_location(float(x))) for p, x in zip(ps, ts)]
-    if ref.open_upper_bound and b_bar > 0:
-        declared.append((1.0 - b_bar, ref.upper_bound))
-    declared = _collapse_at_closed_bounds(declared, ref)
-    percentiles = [Percentile(percentile=float(p), value=float(v)) for p, v in declared]
-    return NumericDistribution.from_question(percentiles, question)
+    """Pool open tails and average interior quantiles without merging nearby point masses."""
+    return _hybrid_core(dists, question, tail_bounds, n_grid)
 
 
 def _collapse_at_closed_bounds(declared: list[tuple[float, float]], ref) -> list[tuple[float, float]]:

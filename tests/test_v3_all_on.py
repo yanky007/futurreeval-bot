@@ -47,7 +47,13 @@ def _run(monkeypatch, tmp_path, q, answer, structure):
     bot.forecasters = {m: AnyLlm(answer) for m in ("sol", "opus", "gemini")}
     seen = {}
 
-    async def dossiers(qq, cruxes=None):
+    async def target(qq, llm):
+        return {"text": "Provisional definition for this question"}
+
+    monkeypatch.setattr(main, "build_target", target)
+
+    async def dossiers(qq, cruxes=None, target=""):
+        seen["target"] = target
         seen["cruxes"] = cruxes
         return await T.fake_dossiers(qq)
     monkeypatch.setattr(main, "build_dossiers", dossiers)
@@ -55,6 +61,12 @@ def _run(monkeypatch, tmp_path, q, answer, structure):
     bot.log_mode = "dry_run"
     report = asyncio.run(bot.forecast_questions([q]))[0]
     rec = json.loads(next((tmp_path / "logs").rglob("*.json")).read_text())
+    assert seen["target"] == rec["target_spec"]["text"] == "Provisional definition for this question"
+    for forecaster in bot.forecasters.values():
+        prompt = forecaster.prompts[-1]
+        assert prompt.count(seen["target"]) == 1
+        assert "strongest evidence against" in prompt and "main assumption" in prompt
+        assert "no defensible reference class" in prompt and "extra weight on the status quo" not in prompt
     return bot, report, rec, seen
 
 
@@ -62,7 +74,7 @@ def test_binary_all_on(monkeypatch, tmp_path, all_on):
     bot, report, rec, seen = _run(monkeypatch, tmp_path, T.question(), "Probability: 40%", T.fake_structure_output)
     assert [c["text"] for c in seen["cruxes"]] == ["When is the next data release?"]
     prompt = bot.forecasters["opus"].prompts[-1]
-    assert prompt.index("Fact sheet") < prompt.index("## Dossier") and "The base rate for this exact window" in prompt
+    assert prompt.index("Fact sheet") < prompt.index("## Dossier") and "current state and time remaining" in prompt
     assert len(rec["members"]) == 3 and all(rec["features"].values()) and rec["fact_sheet"]["text"]
     assert {e["check"] for e in rec["checks"]} == {"sanity", "disagreement"}
     assert report.prediction == pytest.approx(0.40)

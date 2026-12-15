@@ -150,7 +150,7 @@ def test_code_flag_on_a_mismatched_binary_answer():
     assert C.code_flag(None, q, {**rec, "reasoning": "Probability: 30%"}) is None
 
 
-def _run_with_checks(monkeypatch, flags, opus_drop):
+def _run_with_checks(monkeypatch, flags):
     monkeypatch.setenv("ONE_BY_THREE", "true")
     monkeypatch.setenv("SANITY_CHECKS", "true")
     seen = {"calls": 0}
@@ -159,32 +159,30 @@ def _run_with_checks(monkeypatch, flags, opus_drop):
         seen["calls"] += 1
         return flags(record)
 
-    async def fake_confirm(bot, q, record, reason):
-        return opus_drop, "test"
     monkeypatch.setattr(C, "model_flag", fake_model_flag)
-    monkeypatch.setattr(C, "opus_confirms_drop", fake_confirm)
     bot = T.make_bot(monkeypatch, {"sol": 30, "opus": 40, "gemini": 50})
     report = asyncio.run(bot.forecast_questions([T.question()]))[0]
     return bot, report, seen
 
 
-def test_a_flag_that_persists_drops_the_forecast_when_opus_agrees(monkeypatch):
-    bot, report, _ = _run_with_checks(monkeypatch, lambda r: "already settled" if r["model"] == "sol" else None, True)
-    sol = next(m for m in bot.members[123] if m["model"] == "sol")
-    assert sol["dropped"] and len(sol["history"]) == 1 and "Reviewer note" in sol["notes"][-1]
-    assert report.prediction == pytest.approx(logodds_mean([.4, .5], cfg.LOGODDS_CELL_BOUNDS))
-    assert 123 in bot.review
-
-
-def test_a_passing_redo_is_kept_and_opus_keep_keeps_it(monkeypatch):
-    bot, report, _ = _run_with_checks(monkeypatch, lambda r: "x" if r["model"] == "sol" else None, False)
-    assert not any(m.get("dropped") for m in bot.members[123])
+@pytest.mark.parametrize("flag", [None, "already settled"])
+def test_model_flags_are_logged_without_changing_any_forecast(monkeypatch, flag):
+    bot, report, seen = _run_with_checks(monkeypatch, lambda r: flag)
+    assert seen["calls"] == 3 and not any("history" in m for m in bot.members[123])
+    assert all(e["flag"] == flag and "redo" not in e for e in bot.checks[123])
     assert report.prediction == pytest.approx(logodds_mean([.3, .4, .5], cfg.LOGODDS_CELL_BOUNDS))
 
 
-def test_no_flags_change_nothing(monkeypatch):
-    bot, report, seen = _run_with_checks(monkeypatch, lambda r: None, True)
-    assert seen["calls"] == 3 and not any("history" in m for m in bot.members[123])
+@pytest.mark.parametrize("persistent", [False, True])
+def test_simultaneous_code_flags_retry_once_and_keep_all_members(monkeypatch, persistent):
+    def flag(bot, q, record):
+        return "check" if persistent or not record.get("history") else None
+
+    monkeypatch.setattr(C, "code_flag", flag)
+    bot, report, seen = _run_with_checks(monkeypatch, lambda r: "model objection")
+    assert all(m["ok"] and len(m["history"]) == 1 for m in bot.members[123])
+    assert all(e["by"] == "code" and e["redo"] == "done" for e in bot.checks[123])
+    assert {e["by_after_redo"] for e in bot.checks[123]} == ({"code"} if persistent else {"model"})
     assert report.prediction == pytest.approx(logodds_mean([.3, .4, .5], cfg.LOGODDS_CELL_BOUNDS))
 
 
@@ -226,7 +224,7 @@ def test_status_quo_procedure_replaces_the_heuristic_in_real_prompts(monkeypatch
     bot.forecasters = {m: Recording(p) for m, p in {"sol": 30, "opus": 40, "gemini": 50}.items()}
     asyncio.run(bot.forecast_questions([T.question()]))
     prompt = bot.forecasters["sol"].prompts[0]
-    assert "The base rate for this exact window" in prompt and "extra weight on the status quo" not in prompt
+    assert "current state and time remaining" in prompt and "extra weight on the status quo" not in prompt
     mc_line = ("You write your rationale remembering that (1) good forecasters put extra weight on the status quo "
                "outcome since the world changes slowly most of the time, and (2) good forecasters leave")
     assert "extra weight" not in status_quo_procedure(mc_line)

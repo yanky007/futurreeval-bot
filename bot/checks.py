@@ -7,9 +7,8 @@ Sanity checks, on each forecast:
     forecast that puts probability on dates already past when the rationale says otherwise.
   - by a light model (the parser, Luna): does the forecast contradict a fact the research reports
     as already settled? Disagreeing about the future is not a contradiction.
-  A flagged forecast is redone once with the reason added. If it is flagged again, Opus decides
-  whether to drop it; a forecast is dropped only if another one remains, and the question is
-  marked for review.
+  Only a code flag triggers a single retry. Model flags and any remaining flags are logged
+  without changing or removing a forecast. A failed retry retains the original.
 
 Disagreement check (1x3 only): when the three models are far apart (thresholds set from the
 logs so that about one question in ten fires), a model classifies the disagreement. FACTUAL:
@@ -169,36 +168,6 @@ async def model_flag(bot, q, record) -> str | None:
     return _parse_flag(reply)
 
 
-async def opus_confirms_drop(bot, q, record, reason: str) -> tuple[bool, str]:
-    prompt = clean_indents(f"""
-        A reviewer flagged this forecast twice for contradicting a fact the research reports as
-        already settled. The forecast was redone once with the reviewer's reason and flagged again.
-        Decide whether it should be dropped from the average. Drop it only if the contradiction is
-        real and clear; a judgment you disagree with is not a reason to drop it.
-
-        Question: {q.question_text}
-        Resolution criteria: {q.resolution_criteria}
-
-        Research (openings of each dossier):
-        {_status_context(bot, q)}
-
-        The forecast: {summarize_forecast(q, record['value'])}
-        The reviewer's reason: {reason}
-        The forecaster's rationale (end):
-        {(record.get('reasoning') or '')[-4000:]}
-
-        Reply with one line: DROP: <reason> or KEEP: <reason>.
-        """)
-    try:
-        reply = await asyncio.wait_for(bot.forecasters["opus"].invoke(prompt), timeout=CHECK_TIMEOUT_S)
-    except Exception as e:  # noqa: BLE001
-        return False, f"confirmation failed ({type(e).__name__}); kept"
-    m = re.search(r"\b(DROP|KEEP)\s*:\s*(.+)", reply or "", re.I)
-    if not m:
-        return False, "no clear answer; kept"
-    return m.group(1).upper() == "DROP", m.group(2).strip()[:300]
-
-
 async def _flag(bot, q, record) -> tuple[str | None, str]:
     reason = code_flag(bot, q, record)
     if reason:
@@ -220,9 +189,9 @@ async def sanity_pass(bot, q, cells, runs):
         reason, by = await _flag(bot, q, record)
         entry = {"check": "sanity", "cell": record["cell"], "flag": reason, "by": by}
         log.append(entry)
-        if not reason:
+        if by != "code":
             return
-        note = ("## Reviewer note\nA reviewer flagged your previous forecast on this question: "
+        note = ("## Consistency check\nYour previous forecast failed this check: "
                 f"{reason}\nCheck this against the research before you answer.")
         try:
             runs[i] = await bot._forecast_cell(q, cells[i], notes=record.get("notes", []) + [note], record=record)
@@ -233,15 +202,6 @@ async def sanity_pass(bot, q, cells, runs):
         record, _ = runs[i]
         reason2, by2 = await _flag(bot, q, record)
         entry.update(redo="done", flag_after_redo=reason2, by_after_redo=by2)
-        if not reason2:
-            return
-        others = sum(1 for j, r in enumerate(runs) if j != i and not isinstance(r, BaseException) and r is not None)
-        drop, why = await opus_confirms_drop(bot, q, record, reason2)
-        entry.update(opus=("DROP" if drop else "KEEP"), opus_reason=why)
-        if drop and others:
-            record.update(ok=False, dropped=True)
-            runs[i] = None
-            bot.review.add(pid)
 
     await asyncio.gather(*[one(i) for i in range(len(runs))])
     return runs

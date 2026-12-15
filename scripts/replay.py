@@ -17,13 +17,16 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from bot import config as cfg  # noqa: E402
-from bot.postprocess import aggregate_binary, find_lumps, hybrid_quantile_average  # noqa: E402
+from bot.postprocess import aggregate_binary, find_lumps, hybrid_quantile_average, parse_stated_probabilities  # noqa: E402
 
-NUMERIC = {"NumericQuestion", "DiscreteQuestion"}
+NUMERIC = {"NumericQuestion", "DiscreteQuestion", "DateQuestion"}
 
 
 def numeric_question(rec: dict) -> SimpleNamespace:
     meta, f = rec.get("question_meta", {}), rec["forecast"]
+    # Date member values and submitted grids are in epoch seconds. Metadata may be ISO dates.
+    if rec["type"] == "DateQuestion":
+        meta = {**meta, "lower_bound": f[0]["v"], "upper_bound": f[-1]["v"]}
     return SimpleNamespace(
         lower_bound=meta.get("lower_bound", f[0]["v"]), upper_bound=meta.get("upper_bound", f[-1]["v"]),
         open_lower_bound=meta.get("open_lower_bound", f[0]["p"] > 0),
@@ -43,6 +46,16 @@ def replay(rec: dict) -> dict | None:
     if rec["type"] == "BinaryQuestion":
         new = aggregate_binary([m["value"] for m in ok], len({m["model"] for m in ok}))
         return {"old": rec["forecast"], "new": new, "diff": abs(new - rec["forecast"]), "trigger": False}
+    if rec["type"] == "MultipleChoiceQuestion":
+        def options(value):
+            return {o["option_name"]: o["probability"] for o in value["predicted_options"]}
+
+        old = options(rec["forecast"])
+        members = [options(m["value"]) for m in ok]
+        if any(m.keys() != old.keys() for m in members):
+            raise ValueError(f"Option mismatch on {rec['post_id']}")
+        new = {name: sum(m[name] for m in members) / len(members) for name in old}
+        return {"old": old, "new": new, "diff": max(abs(new[k] - old[k]) for k in old), "trigger": False}
     if rec["type"] in NUMERIC:
         from forecasting_tools import NumericDistribution, Percentile
         q = numeric_question(rec)
@@ -55,7 +68,32 @@ def replay(rec: dict) -> dict | None:
         return {"old": old, "new": new, "diff": float(np.abs(new - old).max()), "trigger": bool(lumps),
                 "lumps": lumps, "at": rec["forecast"][k]["v"],
                 "first_bin_old": float(old[1] - old[0]), "first_bin_new": float(new[1] - new[0])}
-    return None  # multiple choice: aggregation is the library's and is unchanged
+    return None
+
+
+def boundary_audit(rec: dict, result: dict) -> list[str]:
+    """Contrast explicit member probabilities with standardized tails or discrete edge bins.
+    A continuous edge bin includes nearby values and cannot measure an exact atom.
+    """
+    if rec["type"] not in NUMERIC:
+        return []
+    members = [parse_stated_probabilities(m.get("reasoning") or "") for m in rec["members"] if m.get("ok")]
+    q = numeric_question(rec)
+    checks = []
+    if q.open_lower_bound:
+        checks.append(("below", lambda c: c[0]))
+    elif q.is_discrete:
+        checks.append(("at_lower", lambda c: c[1] - c[0]))
+    if q.open_upper_bound:
+        checks.append(("above", lambda c: 1 - c[-1]))
+    elif q.is_discrete:
+        checks.append(("at_upper", lambda c: c[-1] - c[-2]))
+    lines = []
+    for name, mass in checks:
+        if any(name in m for m in members):
+            values = ", ".join(f"{m[name]:.2%}" if name in m else "?" for m in members)
+            lines.append(f"{name} stated [{values}]  logged {mass(result['old']):.2%}  replay {mass(result['new']):.2%}")
+    return lines
 
 
 def main(folder: str) -> None:
@@ -64,12 +102,14 @@ def main(folder: str) -> None:
         r = replay(rec) if "type" in rec else None
         if r is None:
             continue
-        flag = "TRIGGER" if r["trigger"] else ("CHANGED" if r["diff"] > 0.005 else "same")
-        line = f"{rec['post_id']:>6} {rec['type']:<17} max |dCDF| {r['diff']:.4f}  {flag}"
+        flag = "CHANGED" if r["diff"] > 1e-9 else "same"
+        line = f"{rec['post_id']:>6} {rec['type']:<17} max |delta| {r['diff']:.4f}  {flag}"
         if r.get("lumps"):
             line += (f"  lumps {[(round(a, 4), round(b, 4)) for a, b in r['lumps']]}"
                      f"  first bin {r['first_bin_old']:.3f} -> {r['first_bin_new']:.3f}")
         print(line)
+        for detail in boundary_audit(rec, r):
+            print("    " + detail)
 
 
 if __name__ == "__main__":

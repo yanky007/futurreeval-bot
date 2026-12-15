@@ -22,6 +22,7 @@ from google.genai import types
 from bot import config as cfg
 from bot.planner import crux_section
 from bot.sources import format_sources, nest_headings, normalize_url, split_sources
+from bot.target import target_block
 
 URL_RE = re.compile(r"https?://[^\s)\]>\"'<]+")
 
@@ -54,13 +55,14 @@ GENERAL_SECTIONS = [
     "Current status, as of today, of exactly what the resolution criteria measure. Give dates.",
     "The latest value or state reported by the resolution source named in the criteria, if you can find it.",
     "Scheduled events between now and the resolution date that could move the outcome.",
-    "Base rates or reference classes with numbers (how often similar things happened, historical ranges).",
+    "Historical frequencies or ranges given the current state and time remaining, with sample sizes if available.",
     "Evidence pointing each way.",
     "Anything conflicting, stale, or uncertain.",
 ]
-def research_prompt(q: MetaculusQuestion, cruxes: list[dict] | None = None) -> str:
-    """The prompt every researcher answers: the same general sections for all three routes.
-    With planner cruxes, a section lists them before Sources; without, the prompt is as before."""
+
+
+def research_prompt(q: MetaculusQuestion, cruxes: list[dict] | None = None, target: str = "") -> str:
+    """All routes get the original criteria, optional target and any planner questions."""
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     sections = list(GENERAL_SECTIONS)
     crux = crux_section(cruxes or [], number=len(sections) + 1)
@@ -81,6 +83,13 @@ def research_prompt(q: MetaculusQuestion, cruxes: list[dict] | None = None) -> s
         Fine print: {q.fine_print}
         Question closes: {q.close_time}. Scheduled to resolve: {q.scheduled_resolution_time}.
 
+        {target_block(target)}
+
+        Date each key claim by observation date (or say unknown). Label it DIRECT if it measures
+        the target, PROXY if it measures something related, STALE if superseded or too old for
+        the claim, or UNAVAILABLE if you could not verify the requested fact. Explain any mismatch
+        briefly. Missing evidence alone does not establish that an event has not happened.
+
         Write a dossier with these sections:
         """
     )
@@ -88,7 +97,7 @@ def research_prompt(q: MetaculusQuestion, cruxes: list[dict] | None = None) -> s
 
 
 # ---- A: Sol native search ---------------------------------------------------
-async def dossier_sol(q: MetaculusQuestion, cruxes=None) -> str:
+async def dossier_sol(q: MetaculusQuestion, cruxes=None, target="") -> str:
     llm = GeneralLlm(
         model=cfg.SOL,
         temperature=None,
@@ -101,7 +110,7 @@ async def dossier_sol(q: MetaculusQuestion, cruxes=None) -> str:
         web_search_options={"search_context_size": "medium"},
         reasoning={"effort": cfg.RESEARCH_EFFORT},
     )
-    return await llm.invoke(research_prompt(q, cruxes))
+    return await llm.invoke(research_prompt(q, cruxes, target))
 
 
 def _sol_searcher() -> GeneralLlm:
@@ -142,10 +151,10 @@ def _gemini() -> genai.Client:
     return _client
 
 
-async def dossier_gemini(q: MetaculusQuestion, cruxes=None) -> str:
+async def dossier_gemini(q: MetaculusQuestion, cruxes=None, target="") -> str:
     resp = await _gemini().aio.models.generate_content(
         model=cfg.GEMINI_MODEL,
-        contents=research_prompt(q, cruxes),
+        contents=research_prompt(q, cruxes, target),
         config=types.GenerateContentConfig(
             tools=[
                 # No domain filter: exclude_domains is Vertex-only and the Developer API rejects it.
@@ -357,7 +366,7 @@ async def _latest_news(query: str) -> tuple[str, list[dict]]:
     return "Here are the relevant news articles:\n\n" + s._format_articles(articles), known
 
 
-async def dossier_asknews(q: MetaculusQuestion, cruxes=None) -> str:
+async def dossier_asknews(q: MetaculusQuestion, cruxes=None, target="") -> str:
     if not cfg.use_asknews():
         raise SourceDisabled("AskNews disabled (USE_ASKNEWS=false)")
     news, known = await _latest_news(q.question_text)
@@ -380,7 +389,7 @@ async def dossier_asknews(q: MetaculusQuestion, cruxes=None) -> str:
         reasoning_effort="low",
     )
     prompt = (
-        research_prompt(q, cruxes)
+        research_prompt(q, cruxes, target)
         + "\n\nBuild the dossier using ONLY the material below. Do not add outside facts.\n\n"
         + raw[: cfg.RAW_CHARS]
     )
@@ -402,12 +411,12 @@ def finish_dossier(res: "RawDossier | str") -> Dossier:
                    prose_chars=len(prose), meta=raw.meta)
 
 
-async def build_dossiers(q: MetaculusQuestion, cruxes: list[dict] | None = None
+async def build_dossiers(q: MetaculusQuestion, cruxes: list[dict] | None = None, target: str = ""
                         ) -> tuple[dict[str, Dossier], dict[str, str]]:
     """Returns (dossiers that succeeded, errors for the ones that failed)."""
     keys = list(SOURCES)
     results = await asyncio.gather(
-        *[asyncio.wait_for(SOURCES[k][1](q, cruxes), timeout=cfg.RESEARCH_TIMEOUT_S + 30) for k in keys],
+        *[asyncio.wait_for(SOURCES[k][1](q, cruxes, target), timeout=cfg.RESEARCH_TIMEOUT_S + 30) for k in keys],
         return_exceptions=True,
     )
     dossiers, errors = {}, {}

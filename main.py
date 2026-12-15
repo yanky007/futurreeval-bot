@@ -64,6 +64,7 @@ from bot.postprocess import (
 from bot.planner import plan_cruxes
 from bot.prompt_rules import forecast_rules, point_mass_anchors, point_mass_prompt, status_quo_procedure
 from bot.sources import nest_headings
+from bot.target import build_target, target_block
 from bot.test_selection import select_test_question
 
 dotenv.load_dotenv()
@@ -829,6 +830,7 @@ class ThreeByThreeBot(FallTemplateBot2026):
         self.planners = None  # set to cfg.build_forecasters(cfg.PLANNER_EFFORT) when run; tests use the forecasters
         self.dossiers: dict[int, dict[str, str]] = {}  # what the forecasters read
         self.dossier_details: dict[int, dict] = {}  # Dossier objects: raw text, sources, prose length
+        self.targets: dict[int, dict | None] = {}
         self.plans: dict[int, dict | None] = {}  # planner cruxes per question (bot/planner.py)
         self.fact_sheets: dict[int, dict | None] = {}  # computed fact sheet (bot/fact_sheet.py)
         self.checks: dict[int, list[dict]] = {}  # sanity and disagreement check results (bot/checks.py)
@@ -865,8 +867,10 @@ class ThreeByThreeBot(FallTemplateBot2026):
         async with self._concurrency_limiter:
             planning = plan_cruxes(question, self.planners or self.forecasters) if cfg.use_planner() else _none()
             sheet_task = build_fact_sheet(question) if features.on("FACT_SHEET") else _none()
-            plan, sheet = await asyncio.gather(planning, sheet_task)
-            details, errors = await build_dossiers(question, (plan or {}).get("cruxes"))
+            target_task = build_target(question, self.get_llm("parser", "llm")) if features.on("TARGET_SPEC") else _none()
+            plan, sheet, target = await asyncio.gather(planning, sheet_task, target_task)
+            self.targets[pid] = target
+            details, errors = await build_dossiers(question, (plan or {}).get("cruxes"), (target or {}).get("text", ""))
         self.plans[pid] = plan
         self.fact_sheets[pid] = sheet
         dossiers = {k: d.for_forecasters() for k, d in details.items()}  # [n] markers, no URLs
@@ -892,13 +896,14 @@ class ThreeByThreeBot(FallTemplateBot2026):
         pid = question.id_of_post
         dossiers = self.dossiers[pid]
         sheet = (self.fact_sheets.get(pid) or {}).get("text")
-        parts = []
+        target = (self.targets.get(pid) or {}).get("text")
+        parts = [target_block(target)] if target else []
         if sheet:
             parts.append("## Fact sheet (computed in code from the resolution source; check it against the raw rows shown)\n"
                          + nest_headings(sheet, 3))
         if cell.order:
-            parts.append(f"Three research assistants each wrote a dossier. Read all {len(cell.order)}; "
-                         "where they disagree, say which you trust and why.")
+            parts.append("Read all available dossiers. Check consequential claims and labels "
+                         "against the criteria. Where sources disagree, say which you trust and why.")
             parts += [f"## Dossier {d}: {SOURCES[d][0]}\n{nest_headings(dossiers[d], 3)}" for d in cell.order]
         else:
             parts.append(dossiers[cell.dossier])
