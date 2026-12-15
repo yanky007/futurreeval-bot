@@ -16,6 +16,8 @@ jobs:
     timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: minibench-v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -27,6 +29,15 @@ jobs:
         run: uv run python main.py --mode tournament
         env:
           LOG_LEVEL: WARNING
+          TARGET_SPEC: "true"
+          PLANNER: "false"
+          FACT_SHEET: "false"
+          ONE_BY_THREE: "true"
+          SANITY_CHECKS: "true"
+          DISAGREEMENT_CHECK: "true"
+          STATUS_QUO_PROCEDURE: "true"
+          MC_GEOMETRIC: "false"
+          POINT_MASS_QUESTION: "true"
           METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
