@@ -30,7 +30,7 @@ jobs:
         env:
           LOG_LEVEL: WARNING
           TARGET_SPEC: "true"
-          PLANNER: "false"
+          PLANNER: "true"
           FACT_SHEET: "false"
           ONE_BY_THREE: "true"
           SANITY_CHECKS: "true"
