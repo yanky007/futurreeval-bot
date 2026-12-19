@@ -17,7 +17,7 @@ DEFAULTS = {
     "SANITY_CHECKS": True,         # only code flags trigger a retry
     "DISAGREEMENT_CHECK": True,    # Tier 1: act only when the models are far apart
     "STATUS_QUO_PROCEDURE": True,  # conditional reference class, counterevidence and estimate
-    "EVIDENCE_TEST": True,         # Tier 3: discount evidence that would turn up whatever the outcome (bot/prompt_rules.py)
+    "EVIDENCE_TEST": False,        # Tier 3, on trial: discount evidence that would turn up whatever the outcome (bot/prompt_rules.py)
     "MC_GEOMETRIC": False,         # Tier 3: pool multiple choice like binary (aggregation only; invisible in reasoning)
     "POINT_MASS_QUESTION": True,   # Tier 3: ask for P(exactly a closed bound) directly
 }
