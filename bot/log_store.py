@@ -84,6 +84,7 @@ def _question_record(bot, question, mode: str, report=None, error=None) -> dict:
     rec["features"] = snapshot()  # which switches were on (bot/features.py)
     rec["fact_sheet"] = getattr(bot, "fact_sheets", {}).get(pid)  # computed from the resolution series, or why not
     rec["checks"] = getattr(bot, "checks", {}).get(pid, [])  # sanity and disagreement checks
+    rec["compare_switch"] = getattr(bot, "compare_switch", None)  # compare mode: each member has an "arm"
     rec["marked_for_review"] = pid in getattr(bot, "review", set())
     return rec
 

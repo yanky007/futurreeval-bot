@@ -1,5 +1,6 @@
 """v3 switches: 1x3, specialist briefs, fact sheet, checks, and the three judgment changes. No network."""
 import asyncio
+import os
 import json
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -238,6 +239,35 @@ def test_evidence_test_switch(monkeypatch, on):
     asyncio.run(bot.forecast_questions([T.question()]))
     for f in bot.forecasters.values():
         assert ("Evidence test" in f.prompts[0]) == (on == "true")
+
+
+def test_compare_mode_changes_only_the_switch(monkeypatch, tmp_path):
+    """Two questions at once: one round of research each, then every model twice per setting."""
+    monkeypatch.setenv("EVIDENCE_TEST", "false")
+    monkeypatch.setenv("ONE_BY_THREE", "true")
+    monkeypatch.chdir(tmp_path)
+    bot = T.make_bot(monkeypatch, {"sol": 30, "opus": 40, "gemini": 50})
+
+    class Slow(Recording):
+        async def invoke(self, prompt):
+            await asyncio.sleep(0.01)  # lets the two questions overlap
+            return await super().invoke(prompt)
+    bot.forecasters = {m: Slow(p) for m, p in {"sol": 30, "opus": 40, "gemini": 50}.items()}
+    bot.compare_switch, bot.log_mode = "EVIDENCE_TEST", "compare"
+    qs = [T.question(), T.question().model_copy(update={"id_of_post": 456, "question_text": "Another one?"})]
+    asyncio.run(bot.forecast_questions(qs))
+    assert len(list((tmp_path / "logs").rglob("*.json"))) == 2
+    for q in qs:
+        rec = json.loads(next((tmp_path / "logs").rglob(f"{q.id_of_post}_*.json")).read_text())
+        assert rec["compare_switch"] == "EVIDENCE_TEST"
+        assert sorted((m["arm"], m["model"]) for m in rec["members"]) == sorted(
+            (a, m) for a in ("off", "on") for m in ("sol", "opus", "gemini") for _ in range(2))
+        for f in bot.forecasters.values():
+            mine = [p for p in f.prompts if q.question_text in p]
+            with_test = [p for p in mine if "Evidence test" in p]
+            assert len(mine) == 4 and len(with_test) == 2
+            assert {p.split("- Correct for how")[0] for p in with_test} <= {p.split("- Correct for how")[0] for p in mine}
+    assert os.environ["EVIDENCE_TEST"] == "false"  # put back as it was
 
 
 def _pol(*ps):

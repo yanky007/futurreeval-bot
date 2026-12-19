@@ -29,7 +29,7 @@ Run **Actions → Test Bot**, with **Allow paid API calls** ticked:
 1. **`probe`** calls every model and research source once. Each line should start with `OK`, or `SKIP` for AskNews, which is off in tests by default. If a model isn't found, correct its ID in `bot/config.py`.
 2. **`test_questions`** forecasts one question in Metaculus's unscored testing area. Check that the forecast and its private comment appeared on Metaculus, and look at the actual charges with each provider.
 
-`rerun` forecasts the listed questions again without posting, to compare versions.
+`rerun` forecasts the listed questions again without posting, to compare versions. `compare` researches each listed question once and forecasts it with one switch off and then on (the evidence test by default), also without posting.
 
 ## 4. Go live
 

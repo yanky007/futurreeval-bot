@@ -4,12 +4,12 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "probe = model checks; test_questions = ONE testing-area question; rerun = re-forecast question_ids, never posted"
+        description: "probe = model checks; test_questions = ONE testing-area question; rerun = re-forecast question_ids; compare = question_ids with the evidence test off, then on. Neither is posted"
         default: probe
         type: choice
-        options: [probe, test_questions, rerun]
+        options: [probe, test_questions, rerun, compare]
       question_ids:
-        description: "rerun only: comma-separated post IDs (max 12)"
+        description: "rerun and compare: comma-separated post IDs (max 12 and 3)"
         default: ""
         type: string
       question_id:
@@ -48,6 +48,7 @@ jobs:
         run: |
           if [ "${{ inputs.mode }}" = "probe" ]; then uv run python scripts/probe_models.py
           elif [ "${{ inputs.mode }}" = "rerun" ]; then uv run python main.py --mode rerun --question-ids "$RERUN_IDS"
+          elif [ "${{ inputs.mode }}" = "compare" ]; then uv run python main.py --mode compare --question-ids "$RERUN_IDS"
           else
             args=()
             if [ -n "$TEST_QUESTION_ID" ]; then args+=(--question-id "$TEST_QUESTION_ID"); fi

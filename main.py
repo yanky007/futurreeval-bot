@@ -835,6 +835,9 @@ class ThreeByThreeBot(FallTemplateBot2026):
         self.dossiers: dict[int, dict[str, str]] = {}  # what the forecasters read
         self.dossier_details: dict[int, dict] = {}  # Dossier objects: raw text, sources, prose length
         self.targets: dict[int, dict | None] = {}
+        self.compare_switch: str | None = None  # compare mode: the feature switch being tested
+        self._compare_lock = asyncio.Lock()
+        self.compare_repeats = 2  # forecasts per model and setting, to see past one model's own noise
         self.plans: dict[int, dict | None] = {}  # planner cruxes per question (bot/planner.py)
         self.fact_sheets: dict[int, dict | None] = {}  # computed fact sheet (bot/fact_sheet.py)
         self.checks: dict[int, list[dict]] = {}  # sanity and disagreement check results (bot/checks.py)
@@ -924,6 +927,9 @@ class ThreeByThreeBot(FallTemplateBot2026):
         research = await self.run_research(question)
         summary_report = await self.summarize_research(question, research)
         cells = notepad.note_entries["grid"]
+        if self.compare_switch:
+            async with self._compare_lock:  # the switch is an environment variable: one question at a time
+                return await self._compare(question, cells, research, summary_report)
         runs = await asyncio.gather(*[self._forecast_cell(question, c) for c in cells], return_exceptions=True)
         if features.on("SANITY_CHECKS"):
             runs = await sanity_pass(self, question, cells, runs)
@@ -940,6 +946,32 @@ class ThreeByThreeBot(FallTemplateBot2026):
             research_report=research, summary_report=summary_report,
             errors=errors, predictions=valid,
         )
+
+    async def _compare(self, question, cells, research, summary_report):
+        """Compare mode: the same research and reading order, forecast with one switch off, then on.
+        No checks or redos, so the switch is the only difference. The log tags every forecast with its
+        setting ("arm"); the report itself carries the "off" forecasts and is never posted."""
+        name, before, kept, errors = self.compare_switch, os.environ.get(self.compare_switch), [], []
+        members = self.members[question.id_of_post]
+        try:
+            for arm in ("off", "on"):
+                os.environ[name] = "true" if arm == "on" else "false"
+                start = len(members)
+                runs = await asyncio.gather(*[self._forecast_cell(question, c) for _ in range(self.compare_repeats)
+                                              for c in cells], return_exceptions=True)
+                for record in members[start:]:
+                    record["arm"] = arm
+                errors += [f"{name} {arm}: {type(r).__name__}: {r}" for r in runs if isinstance(r, BaseException)]
+                if arm == "off":
+                    kept = [r[1] for r in runs if not isinstance(r, BaseException)]
+        finally:
+            os.environ.pop(name, None)
+            if before is not None:
+                os.environ[name] = before
+        if not kept:
+            raise RuntimeError(f"Every forecast with {name} off failed: {errors}")
+        return ResearchWithPredictions(research_report=research, summary_report=summary_report,
+                                       errors=errors, predictions=kept)
 
     async def _forecast_cell(self, question, cell, notes: list[str] | None = None, record: dict | None = None):
         """One forecast. Returns (record, prediction). With `record`, this is a redo: the previous
@@ -1064,7 +1096,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--mode",
         type=str,
-        choices=["tournament", "minibench", "test_questions", "dry_run", "metaculus_cup", "rerun"],
+        choices=["tournament", "minibench", "test_questions", "dry_run", "metaculus_cup", "rerun", "compare"],
         default="tournament",
         help="What to forecast on (default: tournament)",
     )
@@ -1074,21 +1106,27 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--question-ids", type=str, default="",
-        help="rerun mode: comma-separated post IDs to forecast again, never posted",
+        help="rerun and compare modes: comma-separated post IDs to forecast, never posted",
+    )
+    parser.add_argument(
+        "--switch", type=str, default="EVIDENCE_TEST",
+        help="compare mode: the switch in bot/features.py to forecast with, off and then on",
     )
     args = parser.parse_args()
     run_mode: str = args.mode
-    if run_mode == "rerun" and not args.question_ids.strip():
-        parser.error("rerun needs --question-ids")
+    if run_mode in ("rerun", "compare") and not args.question_ids.strip():
+        parser.error(f"{run_mode} needs --question-ids")
+    if run_mode == "compare" and args.switch not in features.DEFAULTS:
+        parser.error(f"unknown switch {args.switch}")
     if args.question_id is not None and run_mode not in ("test_questions", "dry_run"):
         parser.error("--question-id is only supported for testing-area modes")
 
     if run_mode in ("test_questions", "dry_run"):  # test runs: AskNews only if switched on
         os.environ.setdefault("USE_ASKNEWS", str(cfg.ASKNEWS_IN_TESTS).lower())
-    if run_mode == "rerun":  # a comparison run: all three dossiers, as in the tournament
+    if run_mode in ("rerun", "compare"):  # a comparison run: all three dossiers, as in the tournament
         os.environ["USE_ASKNEWS"] = "true"
     check_environment(strict=True)
-    publish_to_metaculus = run_mode not in ("dry_run", "rerun")
+    publish_to_metaculus = run_mode not in ("dry_run", "rerun", "compare")
     print_startup_banner(run_mode, will_publish=publish_to_metaculus)
 
     # Models, effort levels and limits are set in bot/config.py; optional stages in bot/features.py.
@@ -1113,6 +1151,8 @@ if __name__ == "__main__":
     template_bot.planners = cfg.build_forecasters(cfg.PLANNER_EFFORT)
     if run_mode == "rerun":  # e.g. "rerun@rerun-old": tells the two bots' logs apart
         template_bot.log_mode = f"rerun@{os.getenv('GITHUB_REF_NAME', 'local')}"
+    if run_mode == "compare":
+        template_bot.compare_switch = args.switch
 
     # Per-mode tournament URL shown in the summary banner footer. These
     # piggyback on the forecasting_tools SDK constants and need updating
@@ -1163,13 +1203,14 @@ if __name__ == "__main__":
                 client.CURRENT_METACULUS_CUP_ID, return_exceptions=True
             )
         )
-    elif run_mode == "rerun":
+    elif run_mode in ("rerun", "compare"):
         # Old vs new bot on questions already forecast. Posting is off (publish_to_metaculus above).
         # Resolved questions are skipped: research would find the answer.
         template_bot.skip_previously_forecasted_questions = False
         ids = [int(x) for x in args.question_ids.replace(" ", "").split(",") if x]
-        if len(ids) > 12:
-            raise SystemExit(f"rerun is capped at 12 questions per run (got {len(ids)})")
+        cap = 3 if run_mode == "compare" else 12  # compare makes four times as many forecasts per question
+        if len(ids) > cap:
+            raise SystemExit(f"{run_mode} is capped at {cap} questions per run (got {len(ids)})")
         selected = []
         for pid in ids:
             q = client.get_question_by_post_id(pid)
@@ -1177,7 +1218,7 @@ if __name__ == "__main__":
                 print(f"SKIPPED {pid}: already resolved ({q.resolution_string})", flush=True)
                 continue
             selected.append(q)
-        print(f"RERUN, NOT POSTED: {len(selected)} questions: {[q.id_of_post for q in selected]}", flush=True)
+        print(f"{run_mode.upper()}, NOT POSTED: {len(selected)} questions: {[q.id_of_post for q in selected]}", flush=True)
         forecast_reports = asyncio.run(
             template_bot.forecast_questions(selected, return_exceptions=True)
         )
