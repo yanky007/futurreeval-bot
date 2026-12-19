@@ -65,7 +65,7 @@ Tournament rules bar looking at a forecast on an open question and then changing
 
 Live for the Fall 2026 season. Too few questions have resolved to say how accurate the bot is, so there are no performance claims here yet. The design questions I'm still working through are in [`docs/OPEN_QUESTIONS.md`](docs/OPEN_QUESTIONS.md).
 
-The live workflows run the `minibench-v4` branch, so `main` can change without affecting a tournament in progress.
+The live bot runs from `main`, so what you see here is what is forecasting. Changes are made on a branch and go live when they are merged.
 
 ## Code map
 
