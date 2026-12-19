@@ -1,11 +1,11 @@
-"""Switches for every change made after Release 1, so the live bot can run any subset.
+"""Switches for each optional stage of the bot, so a run can use any subset.
 
 Each switch is read at call time from an environment variable of the same name ("true" or
 "false"); without one, DEFAULTS applies. A workflow can set them in its env block, so the live
 bot and a test branch can differ without a code change.
 
-Tier, in the structural review's terms: 1 = output unchanged where its trigger is absent;
-2 = adds information; 3 = changes judgment (held for scored outcomes by the selection rule).
+Each switch has a tier: 1 = output unchanged unless its trigger fires; 2 = adds information;
+3 = changes judgment, so it should ultimately be judged on resolved questions.
 """
 import os
 

@@ -1,7 +1,7 @@
 [project]
 name = "futureeval-bot"
 version = "0.1.0"
-description = ""
+description = "An LLM ensemble that forecasts Metaculus questions in the FutureEval bot tournament"
 authors = [{ name = "Yanky Landau" }]
 readme = "README.md"
 requires-python = ">=3.11,<3.14"

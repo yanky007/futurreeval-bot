@@ -64,7 +64,7 @@ def _question_record(bot, question, mode: str, report=None, error=None) -> dict:
         rec.update({
             "forecast": submitted_forecast(report),
             "minutes": report.minutes_taken,
-            "cost_estimate_usd": report.price_estimate,  # unreliable for new models; see guide
+            "cost_estimate_usd": report.price_estimate,  # unreliable for new models: check the provider's own billing
             "minor_errors": report.errors,
         })
     if error is not None:

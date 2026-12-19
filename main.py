@@ -817,9 +817,12 @@ class FallTemplateBot2026(ForecastBot):
 
 
 class ThreeByThreeBot(FallTemplateBot2026):
-    """3 research dossiers x 3 forecasting models = 9 forecasts per question.
-    A failed dossier drops its row (6 or 3 forecasts). Aggregation: binary = mean of log-odds,
-    then clipped; MC = mean (framework); numeric/date = pooled tails + averaged quantiles."""
+    """Three research dossiers, three forecasting models.
+
+    1x3 (ONE_BY_THREE on, the default): each model reads every dossier that succeeded and makes
+    one forecast, so there are 3 per question. 3x3 (off): each model forecasts from each dossier
+    separately, so there are 9, and a failed dossier drops its row. Aggregation: binary = mean of
+    log-odds, then clipped; MC = mean (framework); numeric/date = pooled tails + averaged quantiles."""
 
     _max_concurrent_questions = 3
     _concurrency_limiter = asyncio.Semaphore(_max_concurrent_questions)
@@ -954,7 +957,7 @@ class ThreeByThreeBot(FallTemplateBot2026):
         try:
             pred = await super()._make_prediction(question, self._cell_input(question, cell, notes))
             record.update(ok=True, value=to_jsonable(pred.prediction_value), reasoning=pred.reasoning)
-            # The comment gets nested headings (repo TODO #1); the log above keeps the raw text.
+            # The comment gets nested headings; the log above keeps the raw text.
             return record, pred.model_copy(update={"reasoning": f"[cell {cell.label}]\n{nest_headings(pred.reasoning, 3)}"})
         except Exception as e:
             record["error"] = f"{type(e).__name__}: {e}"[:500]
@@ -1082,9 +1085,7 @@ if __name__ == "__main__":
     publish_to_metaculus = run_mode not in ("dry_run", "rerun")
     print_startup_banner(run_mode, will_publish=publish_to_metaculus)
 
-    # Configure the bot. The `llms=` block below is commented out to use
-    # whichever default models forecasting-tools picks based on your env vars;
-    # uncomment and edit to pin specific models.
+    # Models, effort levels and limits are set in bot/config.py; optional stages in bot/features.py.
     support_llm = cfg.build_support_llm()
     template_bot = ThreeByThreeBot(
         research_reports_per_question=1,
@@ -1094,7 +1095,7 @@ if __name__ == "__main__":
         folder_to_save_reports_to=None,
         skip_previously_forecasted_questions=True,
         extra_metadata_in_explanation=True,
-        required_successful_predictions=0.33,  # need >= 3 of 9 forecasts to succeed
+        required_successful_predictions=0.33,  # at least 1 of 3 forecasts (or 3 of 9 in the 3x3) must succeed
         llms={
             "default": cfg.build_forecasters()["sol"],  # only used outside the 3x3 cells
             "summarizer": support_llm,
@@ -1123,7 +1124,7 @@ if __name__ == "__main__":
     # summary printers below.
     client = MetaculusClient()
     if run_mode == "tournament":
-        # Main Fall tournament ONLY. MiniBench has its own mode/workflow (see guide Phase 7).
+        # Main Fall tournament ONLY. MiniBench has its own mode and workflow.
         forecast_reports = asyncio.run(
             template_bot.forecast_on_tournament(
                 client.CURRENT_AI_COMPETITION_ID, return_exceptions=True

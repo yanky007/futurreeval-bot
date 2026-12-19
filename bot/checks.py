@@ -1,4 +1,4 @@
-"""Checks that act only when they fire (implementation plan, Release 3). A question that passes
+"""Checks that act only when they fire. A question that passes
 them comes out unchanged.
 
 Sanity checks, on each forecast:

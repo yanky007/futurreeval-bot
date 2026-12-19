@@ -23,7 +23,7 @@ Rules you must follow:
 
 # ---- STATUS_QUO_PROCEDURE (bot/features.py) ----------------------------------------------
 # "Put extra weight on the status quo" pushed forecasters in opposite directions on the same
-# question (structural review, Mechanism 3). These replace it with steps every model runs alike.
+# question. These replace it with steps every model runs alike.
 _SQ_STEP = "(b) The status quo outcome if nothing changed."
 _SQ_STEP_NEW = "(b) The current state and what would have to change for each outcome."
 _SQ_BINARY = ("You write your rationale remembering that good forecasters put extra weight on the status quo "

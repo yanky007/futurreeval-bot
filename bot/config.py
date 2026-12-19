@@ -5,15 +5,14 @@ from forecasting_tools import GeneralLlm
 from bot.request_pacing import PacedLlm
 
 # ---- Models -------------------------------------------------------------------
-# Sol and Opus go through OpenRouter (one key, proven request format).
-# Gemini goes direct to Google so your Google AI Pro credits pay for it.
+# Sol and Opus go through OpenRouter (one key). Gemini goes directly to Google.
 SOL = "openrouter/openai/gpt-6.2-sol"
 OPUS = "openrouter/anthropic/claude-opus-5.5"
 GEMINI_MODEL = "gemini-4-hydrogen"               # name for the google-genai SDK
 GEMINI_LITELLM = f"gemini/{GEMINI_MODEL}"         # name for litellm (reads GEMINI_API_KEY)
 CHEAP = "openrouter/openai/gpt-6-luna"            # output parser + research summarizer
 
-FORECAST_EFFORT = "high"           # report: high beat standard 8/8; xhigh ~ high
+FORECAST_EFFORT = "high"           # the forecasters' reasoning effort
 PLANNER_EFFORT = "medium"          # the crux planners (bot/planner.py): a short list, not a forecast
 RESEARCH_EFFORT = "medium"         # Sol's effort while searching
 GEMINI_RESEARCH_THINKING = "low"   # Gemini thinking level while searching
@@ -25,7 +24,7 @@ MODELS = ("sol", "opus", "gemini")
 
 # ---- Research sources -----------------------------------------------------------
 # AskNews runs in live modes until its credit is gone. Test runs (probe, test_questions,
-# dry_run) skip it unless ASKNEWS_IN_TESTS is True: flip it only for the final pre-live test.
+# dry_run) skip it unless ASKNEWS_IN_TESTS is True: flip it only for the last test before going live.
 ASKNEWS_IN_TESTS = False
 
 

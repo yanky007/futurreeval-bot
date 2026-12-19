@@ -1,6 +1,6 @@
 """Builds the three research dossiers for one question, in parallel.
 A = Sol with OpenAI native web search (via OpenRouter)
-B = Gemini with Google Search grounding + URL context (direct, uses your Google credits)
+B = Gemini with Google Search grounding + URL context (called directly, not through OpenRouter)
 C = AskNews articles + fetched resolution-source page, summarized by Gemini
     (skipped in test runs unless ASKNEWS_IN_TESTS; fails, and its row is dropped, once the credit runs out)
 """
@@ -440,7 +440,7 @@ def source_flags(text: str) -> dict[str, list[str]]:
 
 def combine_dossiers(dossiers: dict[str, str], errors: dict[str, str]) -> str:
     """The research section of the private comment. Inner headings are nested under each
-    '## Dossier X' heading so the library's report formatter accepts them (repo TODO #1)."""
+    '## Dossier X' heading so the library's report formatter accepts them."""
     parts = [f"## Dossier {k}: {SOURCES[k][0]}\n{nest_headings(v, 3)}" for k, v in dossiers.items()]
     parts += [f"## Dossier {k}: FAILED ({e})" for k, e in errors.items()]
     return "\n\n".join(parts)

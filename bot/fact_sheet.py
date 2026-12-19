@@ -1,4 +1,4 @@
-"""Computed fact sheet for questions resolved by a data series (structural review, Mechanism 1).
+"""Computed fact sheet for questions resolved by a data series.
 
 No model calls. For each resolution URL in the criteria and fine print (and any CSV or JSON
 download linked from those pages), fetch the whole page, look for a table of dated values, and,

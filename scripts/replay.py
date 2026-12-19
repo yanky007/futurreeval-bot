@@ -4,7 +4,7 @@
 
 For each log: rebuild the members' forecasts, aggregate them with the current code, and compare
 with what was submitted. A change to aggregation should move only the questions it was meant to
-move; everything else should reproduce. Logs from before Release 1 lack question_meta, so bounds,
+move; everything else should reproduce. Older logs lack question_meta, so bounds,
 open bounds and cdf_size are read off the submitted CDF (all linear-scale so far).
 """
 import glob

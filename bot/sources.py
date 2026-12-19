@@ -124,7 +124,7 @@ def nest_headings(text: str, top: int) -> str:
     """Shift Markdown headings so the first one sits at level `top` and none sits above it.
 
     forecasting-tools' report formatter needs the first section to be the highest; a dossier
-    that opens with '#' under a '## Dossier X' wrapper broke that (repo TODO #1)."""
+    that opens with '#' under a '## Dossier X' wrapper broke that."""
     levels = [len(m.group(1)) for m in _HEADING.finditer(text)]
     if not levels:
         return text
