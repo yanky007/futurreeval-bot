@@ -9,11 +9,10 @@ For each question, three frontier models decide what needs to be found out, and 
 ```mermaid
 flowchart TB
     Q([Open question]) --> T[Pin down the target]
-    Q --> N[Three models propose research questions]
-    T & N --> B[Research brief]
-    B --> R1[GPT web search]
-    B --> R2[Gemini + Google Search]
-    B --> R3[News + resolution page]
+    T --> N[Three models propose research questions]
+    N --> R1[GPT web search]
+    N --> R2[Gemini + Google Search]
+    N --> R3[News + resolution page]
     R1 & R2 & R3 --> E[Three evidence dossiers]
     E --> F1[GPT forecast]
     E --> F2[Claude forecast]
@@ -28,7 +27,7 @@ flowchart TB
 ## How it works
 
 1. **Pin down the target.** A light model restates what exactly resolves the question: measure, units, time window, source, exceptions. Later stages treat this as provisional, and the original criteria take precedence.
-2. **Plan the research.** The three forecasting models propose the questions whose answers would most change the forecast. They take turns, in an order that rotates between questions: the first proposes up to three, and each later one endorses those it agrees with and adds up to two. Code pools the list, so no model edits another's questions. Every researcher answers them on top of a standard brief.
+2. **Plan the research.** With the target and the original criteria in hand, the three forecasting models propose the questions whose answers would most change the forecast. They take turns, in an order that rotates between questions: the first proposes up to three, and each later one endorses those it agrees with and adds up to two. Code pools the list, so no model edits another's questions. Every researcher answers them on top of a standard brief.
 3. **Research.** Three dossiers are written independently: GPT with web search, Gemini with Google Search, and AskNews articles plus the resolution source's own page. Researchers may not forecast, and are told not to use Metaculus pages, which can show the community forecast. They label key claims as direct, proxy, stale or unavailable evidence.
 4. **Forecast.** GPT-6.2 Sol, Claude Opus 5.5 and Gemini 4 Hydrogen each read every dossier. The reading order is a balanced shuffle, so each dossier comes first for exactly one model.
 5. **Check.** A forecast that fails a consistency check in code, such as a stated probability that doesn't match the parsed one, gets one retry. If the three forecasts are unusually far apart, a classifier asks why. A factual dispute triggers one targeted search and a fresh round of forecasts. A difference in judgment is left alone, because averaging is the right response to it.

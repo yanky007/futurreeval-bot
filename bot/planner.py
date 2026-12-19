@@ -5,7 +5,8 @@ later planner sees the list, endorses the ones it thinks matter and may add up t
 missing. Code pools the result: every crux is kept, ordered by how many planners back it. No model
 merges or rewrites the list. Every researcher then answers the base questions plus all cruxes.
 
-The order rotates by post ID so that no model always goes first. If every planner fails, the
+Planners also get the provisional target (bot/target.py), marked as provisional, beside the original
+criteria. The order rotates by post ID so that no model always goes first. If every planner fails, the
 research prompt is exactly what it was without a planner.
 """
 import asyncio
@@ -13,6 +14,8 @@ import logging
 import re
 
 from forecasting_tools import MetaculusQuestion, clean_indents
+
+from bot.target import target_block
 
 logger = logging.getLogger(__name__)
 
@@ -35,24 +38,25 @@ def planner_order(post_id: int) -> list[str]:
     return list(MODELS[k:] + MODELS[:k])
 
 
-def _question_block(q: MetaculusQuestion) -> str:
-    return clean_indents(f"""
+def _question_block(q: MetaculusQuestion, target: str = "") -> str:
+    block = clean_indents(f"""
         Question: {q.question_text}
         Resolution criteria: {q.resolution_criteria}
         Fine print: {q.fine_print}
         Background: {q.background_info}
         Question closes: {q.close_time}. Scheduled to resolve: {q.scheduled_resolution_time}.
         """)
+    return f"{block}\n\n{target_block(target)}" if target else block
 
 
-def first_prompt(q: MetaculusQuestion) -> str:
+def first_prompt(q: MetaculusQuestion, target: str = "") -> str:
     return clean_indents(f"""
         You are planning the research for a forecasting question. You will NOT forecast it.
         Three researchers will search the web for the forecaster. They already answer these
         standard questions for every forecast:
         {BASE_QUESTIONS}
 
-        {_question_block(q)}
+        {_question_block(q, target)}
 
         Propose up to {FIRST_MAX} additional research questions specific to this forecast: the
         facts whose answers would most change the probability. Each must be answerable by
@@ -64,7 +68,7 @@ def first_prompt(q: MetaculusQuestion) -> str:
         """)
 
 
-def later_prompt(q: MetaculusQuestion, cruxes: list[dict]) -> str:
+def later_prompt(q: MetaculusQuestion, cruxes: list[dict], target: str = "") -> str:
     listed = "\n".join(f"{i}. {c['text']}" for i, c in enumerate(cruxes, 1)) or "(none yet)"
     return clean_indents(f"""
         You are planning the research for a forecasting question. You will NOT forecast it.
@@ -72,7 +76,7 @@ def later_prompt(q: MetaculusQuestion, cruxes: list[dict]) -> str:
         standard questions for every forecast:
         {BASE_QUESTIONS}
 
-        {_question_block(q)}
+        {_question_block(q, target)}
 
         Other planners proposed these additional, question-specific research questions:
         {listed}
@@ -114,13 +118,14 @@ def pool(cruxes: list[dict]) -> list[dict]:
     return [c for _, c in ranked]
 
 
-async def plan_cruxes(q: MetaculusQuestion, llms: dict) -> dict:
-    """llms maps model name -> object with `async invoke(prompt) -> str` (the forecasters)."""
+async def plan_cruxes(q: MetaculusQuestion, llms: dict, target: str = "") -> dict:
+    """llms maps model name -> object with `async invoke(prompt) -> str` (the forecasters).
+    Without a target, the prompts are exactly as they would be with no target step."""
     order = [m for m in planner_order(q.id_of_post) if m in llms]
     cruxes: list[dict] = []
     raw, errors = {}, {}
     for i, model in enumerate(order):
-        prompt = first_prompt(q) if not cruxes else later_prompt(q, cruxes)
+        prompt = first_prompt(q, target) if not cruxes else later_prompt(q, cruxes, target)
         try:
             reply = await asyncio.wait_for(llms[model].invoke(prompt), timeout=PLANNER_TIMEOUT_S)
         except Exception as e:  # noqa: BLE001 - a planner failing must not cost the forecast

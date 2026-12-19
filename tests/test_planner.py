@@ -59,3 +59,13 @@ def test_research_prompt_unchanged_without_cruxes_and_extended_with_them():
     ext = research_prompt(q(), cr)
     assert "7. Question-specific research questions" in ext and "   a. Is the vote scheduled?" in ext
     assert "8. Sources: a list of URLs" in ext and "7. Sources" not in ext
+
+
+def test_every_planner_sees_the_target_beside_the_original_criteria():
+    replies = {"sol": "CRUX: Is the vote scheduled?", "opus": "ENDORSE: 1", "gemini": "ENDORSE: 1"}
+    llms = {m: Llm(r) for m, r in replies.items()}
+    asyncio.run(P.plan_cruxes(q(3), llms, "X, as certified by the state"))
+    for llm in llms.values():
+        assert "X, as certified by the state" in llm.prompts[0] and "Provisional target" in llm.prompts[0]
+        assert "X happens." in llm.prompts[0]  # the original criteria stay
+    assert "Provisional target" not in P.first_prompt(q(3)) + P.later_prompt(q(3), [])  # no target, no trace

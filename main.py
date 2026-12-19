@@ -864,16 +864,19 @@ class ThreeByThreeBot(FallTemplateBot2026):
             write_question_log(self, question, self.log_mode, report=report)
         return report
 
-    # ---- research: plan, fact sheet and dossiers, once per question ----
+    # ---- research: target, plan, fact sheet and dossiers, once per question ----
     async def run_research(self, question: MetaculusQuestion) -> str:
         pid = question.id_of_post
         async with self._concurrency_limiter:
-            planning = plan_cruxes(question, self.planners or self.forecasters) if cfg.use_planner() else _none()
-            sheet_task = build_fact_sheet(question) if features.on("FACT_SHEET") else _none()
-            target_task = build_target(question, self.get_llm("parser", "llm")) if features.on("TARGET_SPEC") else _none()
-            plan, sheet, target = await asyncio.gather(planning, sheet_task, target_task)
+            # The target comes first: the planners need to know what is being measured.
+            target = await build_target(question, self.get_llm("parser", "llm")) if features.on("TARGET_SPEC") else None
             self.targets[pid] = target
-            details, errors = await build_dossiers(question, (plan or {}).get("cruxes"), (target or {}).get("text", ""))
+            target_text = (target or {}).get("text", "")
+            planning = (plan_cruxes(question, self.planners or self.forecasters, target_text)
+                        if cfg.use_planner() else _none())
+            sheet_task = build_fact_sheet(question) if features.on("FACT_SHEET") else _none()
+            plan, sheet = await asyncio.gather(planning, sheet_task)
+            details, errors = await build_dossiers(question, (plan or {}).get("cruxes"), target_text)
         self.plans[pid] = plan
         self.fact_sheets[pid] = sheet
         dossiers = {k: d.for_forecasters() for k, d in details.items()}  # [n] markers, no URLs

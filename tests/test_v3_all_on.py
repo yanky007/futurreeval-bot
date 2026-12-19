@@ -63,6 +63,8 @@ def _run(monkeypatch, tmp_path, q, answer, structure):
     rec = json.loads(next((tmp_path / "logs").rglob("*.json")).read_text())
     assert seen["target"] == rec["target_spec"]["text"] == "Provisional definition for this question"
     for forecaster in bot.forecasters.values():
+        planning = [p for p in forecaster.prompts if "You are planning the research" in p]
+        assert len(planning) == 1 and seen["target"] in planning[0]  # the target is ready before the planners run
         prompt = forecaster.prompts[-1]
         assert prompt.count(seen["target"]) == 1
         assert "strongest evidence against" in prompt and "main assumption" in prompt
