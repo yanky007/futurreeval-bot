@@ -20,7 +20,7 @@ How to run your own copy on GitHub Actions. Nothing needs to be installed locall
 3. Push the code. **CI** should pass: it runs offline, with no keys.
 4. In your GitHub notification settings, turn on email for failed workflows. A failed run is the bot's alarm.
 
-The live workflows check out a named branch (`ref:` in `run_bot_on_tournament.yaml` and `run_bot_on_minibench.yaml`). Point it at the branch you want to run.
+The live workflows run the code on `main`, so anything merged there goes live at the next run.
 
 ## 3. Test
 
@@ -37,7 +37,7 @@ Set `LIVE` to `true`, then start both tournament workflows once by hand. From th
 
 ## Operating it
 
-- **Changes.** Test on a separate branch with **Test Bot** before pointing the live workflows at it.
+- **Changes.** Work on a separate branch, and try it there with **Test Bot** before merging it into `main`.
 - **Tournament rules.** While a question is open, fix only operational faults such as crashes. Don't read an open question's forecast and then change the bot to improve it.
 - **Missed questions.** The daily check fails, and so sends an email, if a question closed in the last 36 hours without a forecast.
 - **Logs.** Each run saves one JSON file per question as an artifact, kept for 90 days. On a public repository any signed-in GitHub user can download them.
