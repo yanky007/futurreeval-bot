@@ -17,7 +17,7 @@ def test_minibench_research_through_forecast(monkeypatch, tmp_path, failed):
         monkeypatch.delenv(name)
     assert {name for name, enabled in features.snapshot().items() if enabled} == {
         "TARGET_SPEC", "ONE_BY_THREE", "SANITY_CHECKS", "DISAGREEMENT_CHECK",
-        "STATUS_QUO_PROCEDURE", "POINT_MASS_QUESTION"
+        "STATUS_QUO_PROCEDURE", "EVIDENCE_TEST", "POINT_MASS_QUESTION"
     }
     monkeypatch.chdir(tmp_path)
     q = T.question()

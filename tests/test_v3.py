@@ -230,6 +230,16 @@ def test_status_quo_procedure_replaces_the_heuristic_in_real_prompts(monkeypatch
     assert "extra weight" not in status_quo_procedure(mc_line)
 
 
+@pytest.mark.parametrize("on", ["true", "false"])
+def test_evidence_test_switch(monkeypatch, on):
+    monkeypatch.setenv("EVIDENCE_TEST", on)
+    bot = T.make_bot(monkeypatch, {"sol": 30, "opus": 40, "gemini": 50})
+    bot.forecasters = {m: Recording(p) for m, p in {"sol": 30, "opus": 40, "gemini": 50}.items()}
+    asyncio.run(bot.forecast_questions([T.question()]))
+    for f in bot.forecasters.values():
+        assert ("Evidence test" in f.prompts[0]) == (on == "true")
+
+
 def _pol(*ps):
     return PredictedOptionList(predicted_options=[PredictedOption(option_name=f"o{i}", probability=p) for i, p in enumerate(ps)])
 

@@ -68,6 +68,9 @@ def _run(monkeypatch, tmp_path, q, answer, structure):
         prompt = forecaster.prompts[-1]
         assert prompt.count(seen["target"]) == 1
         assert "strongest evidence against" in prompt and "main assumption" in prompt
+        # every question type is told how the evidence was gathered, before the final answer
+        assert prompt.count('headed "Evidence test"') == 1 and "moderate probability on most options" not in prompt
+        assert prompt.index("Your research assistant says") < prompt.index('headed "Evidence test"')
         assert "no defensible reference class" in prompt and "extra weight on the status quo" not in prompt
     return bot, report, rec, seen
 

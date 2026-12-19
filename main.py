@@ -62,7 +62,8 @@ from bot.postprocess import (
     to_jsonable,
 )
 from bot.planner import plan_cruxes
-from bot.prompt_rules import forecast_rules, point_mass_anchors, point_mass_prompt, status_quo_procedure
+from bot.prompt_rules import (evidence_test_options, forecast_rules, point_mass_anchors, point_mass_prompt,
+                              status_quo_procedure)
 from bot.sources import nest_headings
 from bot.target import build_target, target_block
 from bot.test_selection import select_test_question
@@ -1029,6 +1030,8 @@ class ThreeByThreeBot(FallTemplateBot2026):
     async def _multiple_choice_prompt_to_forecast(self, question, prompt):
         if features.on("STATUS_QUO_PROCEDURE"):
             prompt = status_quo_procedure(prompt)
+        if features.on("EVIDENCE_TEST"):
+            prompt = evidence_test_options(prompt)
         pred = await super()._multiple_choice_prompt_to_forecast(question, prompt)
         cell = CURRENT_CELL.get()
         if cell is not None:
