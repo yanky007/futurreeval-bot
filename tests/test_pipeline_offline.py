@@ -4,9 +4,16 @@ import asyncio
 import main
 import pytest
 from bot import config as cfg
+from bot.dossiers import finish_dossier
 from bot.log_store import write_run_log
 from bot.postprocess import logodds_mean
 from forecasting_tools import BinaryPrediction, BinaryQuestion
+
+
+@pytest.fixture(autouse=True)
+def _no_planner(monkeypatch):
+    """These tests are about forecasting; the planner has its own tests below and in test_planner.py."""
+    monkeypatch.setenv("PLANNER", "false")
 
 
 class FakeLlm:
@@ -24,8 +31,12 @@ async def fake_structure_output(text, output_type, **kwargs):
     return BinaryPrediction(prediction_in_decimal=p)
 
 
-async def fake_dossiers(q):
-    return {"A": "dossier A", "B": "dossier B", "C": "dossier C"}, {}
+def _d(text):
+    return finish_dossier(text)
+
+
+async def fake_dossiers(q, cruxes=None, target=""):
+    return {"A": _d("dossier A"), "B": _d("dossier B"), "C": _d("dossier C")}, {}
 
 
 def make_bot(monkeypatch, probs):
@@ -73,6 +84,7 @@ def test_one_family_failing_still_submits(monkeypatch):
 def test_log_written(monkeypatch, tmp_path):
     import json
     from bot.log_store import write_run_log
+    monkeypatch.delenv("GITHUB_SHA", raising=False)  # CI sets it; the log should then say "local"
     bot = make_bot(monkeypatch, {"sol": 30, "opus": 40, "gemini": 50})
     reports = asyncio.run(bot.forecast_questions([question()], return_exceptions=True))
     monkeypatch.chdir(tmp_path)
@@ -81,13 +93,17 @@ def test_log_written(monkeypatch, tmp_path):
     rec = json.loads(files[0].read_text())
     assert rec["forecast"] == pytest.approx(logodds_mean([0.3] * 3 + [0.4] * 3 + [0.5] * 3, (0.005, 0.995)))
     assert len(rec["members"]) == 9 and set(rec["dossiers"]) == {"A", "B", "C"}
+    assert rec["commit"] == "local" and rec["question_meta"]["resolution_criteria"] == "X happens."
+    assert rec["dossiers_raw"]["A"] == "dossier A" and rec["dossier_prose_chars"]["A"] == len("dossier A")
+    assert set(rec["dossier_sources"]) == {"A", "B", "C"}
 
 
 def test_failed_dossier_c_runs_six_cells(monkeypatch, tmp_path):
     import json
 
-    async def no_c(q):
-        return {"A": "dossier A cites polymarket.com", "B": "dossier B"}, {"C": "SourceDisabled: AskNews disabled"}
+    async def no_c(q, cruxes=None, target=""):
+        return ({"A": _d("dossier A cites polymarket.com"), "B": _d("dossier B")},
+                {"C": "SourceDisabled: AskNews disabled"})
 
     bot = make_bot(monkeypatch, {"sol": 30, "opus": 40, "gemini": 50})
     monkeypatch.setattr(main, "build_dossiers", no_c)
@@ -128,6 +144,7 @@ async def fake_date_structure_output(text, output_type, **kwargs):
 
 
 def test_date_question_pinned_to_stated_probabilities(monkeypatch, tmp_path):
+    monkeypatch.setenv("STATUS_QUO_PROCEDURE", "true")
     now = datetime.now(timezone.utc)
     lo, hi = now - timedelta(days=1640), now + timedelta(days=184)  # range mostly in the past
     d = lambda days: (now + timedelta(days=days)).date().isoformat()
@@ -151,6 +168,7 @@ def test_date_question_pinned_to_stated_probabilities(monkeypatch, tmp_path):
     report = asyncio.run(bot.forecast_questions([q]))[0]
 
     prompt = fakes["opus"].prompts[0]
+    assert "strongest evidence against" in prompt and "main assumption" in prompt
     assert "Percentile 1: YYYY-MM-DD" in prompt and "Percentile 99: YYYY-MM-DD" in prompt
     assert "Probability before today: XX%" in prompt and "Probability above the upper bound: XX%" in prompt
     assert "Probability below the lower bound" not in prompt  # lower bound is closed
@@ -168,6 +186,8 @@ def test_date_question_pinned_to_stated_probabilities(monkeypatch, tmp_path):
     rec = json.loads(next((tmp_path / "logs").rglob("321_*.json")).read_text())
     submitted = [x.percentile for x in report.prediction.get_cdf()]
     assert [x["p"] for x in rec["forecast"]] == submitted and len(submitted) == 201
+    from scripts.replay import replay
+    assert replay(rec)["diff"] < 1e-9
 
 
 # ---- each question is logged as soon as it finishes, including failures ----
@@ -201,3 +221,37 @@ def test_each_question_logged_when_it_finishes(monkeypatch, tmp_path):
     # The end-of-run safety net doesn't duplicate them.
     write_run_log(bot, reports, "dry_run")
     assert len(list((tmp_path / "logs").rglob("*.json"))) == 2
+
+
+class PlannerAwareLlm(FakeLlm):
+    async def invoke(self, prompt):
+        if "You are planning the research" in prompt:
+            if "CRUX:" in prompt and "Other planners" not in prompt:
+                return "CRUX: When is the next scheduled vote?\nCRUX: What did the last poll show?"
+            return "ENDORSE: 1\nADD: Has the deadline moved?"
+        return await super().invoke(prompt)
+
+
+def test_planner_cruxes_reach_researchers_and_log(monkeypatch, tmp_path):
+    import json
+    from bot.log_store import write_run_log
+    monkeypatch.setenv("PLANNER", "true")
+    seen = {}
+
+    async def dossiers_seeing_cruxes(q, cruxes=None, target=""):
+        seen["cruxes"] = cruxes
+        return await fake_dossiers(q)
+
+    bot = make_bot(monkeypatch, {"sol": 30, "opus": 40, "gemini": 50})
+    monkeypatch.setattr(main, "build_dossiers", dossiers_seeing_cruxes)
+    bot.forecasters = {m: PlannerAwareLlm(p) for m, p in {"sol": 30, "opus": 40, "gemini": 50}.items()}
+    reports = asyncio.run(bot.forecast_questions([question()], return_exceptions=True))
+    texts = [c["text"] for c in seen["cruxes"]]
+    assert texts[0] == "When is the next scheduled vote?"  # backed by all three planners
+    assert set(texts) == {"When is the next scheduled vote?", "What did the last poll show?",
+                          "Has the deadline moved?"}
+    monkeypatch.chdir(tmp_path)
+    write_run_log(bot, reports, "dry_run")
+    rec = json.loads(next((tmp_path / "logs").rglob("*.json")).read_text())
+    assert rec["plan"]["order"] == ["sol", "opus", "gemini"]  # post 123: 123 % 3 == 0, Sol plans first
+    assert rec["plan"]["cruxes"][0]["backed_by"] == ["sol", "opus", "gemini"]

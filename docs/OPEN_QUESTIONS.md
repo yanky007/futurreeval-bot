@@ -4,7 +4,7 @@ Questions about the bot's design and analysis that are still open. Add to this l
 
 ## 1. Research first or model first?
 
-- **Now:** research first. Three dossiers are written blind to what the forecasters will need, then each model forecasts from each dossier.
+- **Now:** research first. Three dossiers are written blind to what the forecasters will need, then each model reads all three and forecasts.
 - **Alternative (discussed Nov 24):** model first. Each forecaster decides what it wants to calculate and requests that research; researchers return a general dossier plus specific answers, giving 9 targeted research runs. Rough estimate: about 2× the cost per question.
 
 ## 2. Should I expect models to be able to assign confidence to their estimates?
