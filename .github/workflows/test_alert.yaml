@@ -1,18 +1,12 @@
 name: Test phone alert
-
 on:
-  workflow_dispatch:   # opens one test issue, to check that it reaches your phone
-
+  workflow_dispatch:
 permissions:
   contents: read
-  issues: write
-
 jobs:
-  test_alert:
+  probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - run: python3 scripts/alerts.py --test
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
+      - run: pip install -q requests && python3 scripts/probe_fetch.py
