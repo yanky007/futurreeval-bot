@@ -199,8 +199,15 @@ _BLOCK_MARKERS = ("just a moment", "performing security verification", "verify y
 _MD_LINK_RE = re.compile(r"\[[^\]]*\]\([^)]*\)")
 
 
+_DATED_ROW = re.compile(r"\|[^|\n]*\b(?:19|20)\d\d\b[^|\n]*\|[^\n]*\d")  # "| Dec 24, 2026 | 188.61 | ..."
+
+
 def _unusable(text: str) -> bool:
-    """A block screen, an error page, or a page that is almost only navigation links."""
+    """A block screen, an error page, or a page that is almost only navigation links.
+    A page with a real table of dated rows is kept whatever its first lines say: Yahoo Finance
+    carries a hidden "Oops, something went wrong" on pages that loaded fine."""
+    if len(_DATED_ROW.findall(text)) >= 20:
+        return False
     if any(m in text[:4000].lower() for m in _BLOCK_MARKERS):
         return True
     return len(_MD_LINK_RE.sub(" ", text).split()) < 80
@@ -272,14 +279,35 @@ def resolution_urls(*texts: str, k: int = 2) -> list[str]:
     return out
 
 
+_ROW_DATE = re.compile(r"\b((?:19|20)\d\d)-(\d\d)-(\d\d)\b"
+                       r"|\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.? (\d{1,2}), ((?:19|20)\d\d)\b", re.I)
+_MONTHS = "jan feb mar apr may jun jul aug sep oct nov dec".split()
+
+
+def _newest_first(lines: list[str]) -> bool:
+    """True if a table's dated rows run from newest to oldest, as on Yahoo Finance."""
+    days = []
+    for line in lines:
+        if m := _ROW_DATE.search(line):
+            y, mo, d, name, d2, y2 = m.groups()
+            days.append((int(y), int(mo), int(d)) if y else (int(y2), _MONTHS.index(name.lower()) + 1, int(d2)))
+    down = sum(a > b for a, b in zip(days, days[1:]))
+    up = sum(a < b for a, b in zip(days, days[1:]))
+    return len(days) >= 20 and down > 2 * up
+
+
 def _keep_recent(text: str, limit: int) -> str:
     """Pages within the limit pass whole. A long table keeps its first 20 lines (the headers)
-    and as much of its end, the newest rows, as fits. Any other long page is cut as before."""
+    and as much of its end, the newest rows, as fits, or its top if the newest rows come first.
+    Any other long page is cut as before."""
     if len(text) <= limit:
         return text
     lines = text.splitlines()
     if not _looks_tabular(lines):
         return text[:limit]
+    if _newest_first(lines):  # the newest rows are at the top, so drop the bottom
+        cut = text[: limit - 60].rsplit("\n", 1)[0]
+        return f"{cut}\n... ({len(lines) - cut.count(chr(10)) - 1} older rows omitted) ..."
     head = "\n".join(lines[:20])
     budget = limit - len(head) - 80
     tail: list[str] = []
@@ -307,6 +335,21 @@ def page_shape(text: str, kept: str) -> dict:
             "tabular": _looks_tabular(lines), "kept": kept}
 
 
+# FRED never answers a request that claims to be a browser, but serves an honest one at once.
+BOT_UA = "futureeval-bot (https://github.com/yanky007/futurreeval-bot)"
+_FRED_SERIES = re.compile(r"^https?://fred\.stlouisfed\.org/(?:series|data)/([A-Za-z0-9_]+)", re.I)
+
+
+def _fetch_fred(series: str) -> str:
+    """A FRED series from the site's own CSV download: every value, newest last."""
+    r = requests.get("https://fred.stlouisfed.org/graph/fredgraph.csv", params={"id": series}, timeout=30,
+                     headers={"User-Agent": BOT_UA})
+    r.raise_for_status()
+    if not r.text.lstrip().lower().startswith(("observation_date", "date")):
+        raise RuntimeError("unusable page")
+    return r.text
+
+
 def _fetch_direct(url: str) -> str:
     r = requests.get(url, timeout=30, headers={"User-Agent": BROWSER_UA, "Accept": "*/*"})
     r.raise_for_status()
@@ -320,7 +363,8 @@ def _fetch_direct(url: str) -> str:
 def _fetch_raw(url: str, direct_first: bool = False) -> tuple[str, str]:
     """The whole page as text, untrimmed: (text, how). Jina Reader first, then a direct request
     from the runner if Jina errors or returns a block screen or a page of navigation links.
-    direct_first (for data downloads such as CSV files) reverses the order."""
+    direct_first (for data downloads such as CSV files) reverses the order.
+    A FRED series is read from FRED's own CSV download first."""
     def jina() -> str:
         r = requests.get(f"https://r.jina.ai/{url}", timeout=30)
         r.raise_for_status()
@@ -329,6 +373,8 @@ def _fetch_raw(url: str, direct_first: bool = False) -> tuple[str, str]:
         return r.text
 
     routes = [("direct", _fetch_direct), ("jina", jina)] if direct_first else [("jina", jina), ("direct", _fetch_direct)]
+    if m := _FRED_SERIES.match(url):
+        routes.insert(0, ("fred csv", lambda: _fetch_fred(m.group(1).upper())))
     errors = []
     for how, fn in routes:
         try:
@@ -339,8 +385,8 @@ def _fetch_raw(url: str, direct_first: bool = False) -> tuple[str, str]:
 
 
 def _fetch_page(url: str) -> tuple[str, str, dict]:
-    """Returns (text, how, shape): how is 'jina' or 'direct'; shape describes the page before
-    trimming (see page_shape). Raises if both routes fail."""
+    """Returns (text, how, shape): how is 'jina', 'direct' or 'fred csv'; shape describes the page before
+    trimming (see page_shape). Raises if every route fails."""
     text, how = _fetch_raw(url)
     return _keep_recent(text, cfg.PAGE_CHARS), how, _shape_after(text)
 

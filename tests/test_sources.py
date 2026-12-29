@@ -148,3 +148,39 @@ def test_fetch_logs_page_shape(monkeypatch):
 def test_wikipedia_data_pages_are_kept():
     text = "https://en.wikipedia.org/wiki/Template:2026_Atlantic_hurricane_season and https://en.wikipedia.org/wiki/Talk:X"
     assert D.resolution_urls(text) == ["https://en.wikipedia.org/wiki/Template:2026_Atlantic_hurricane_season"]
+
+
+def _yahoo(n=260):
+    from datetime import date, timedelta
+    return [f"| {(date(2026, 12, 24) - timedelta(days=i)).strftime('%b %d, %Y')} | {500 - i}.10 | {500 - i}.20 | 1,000 |" for i in range(n)]
+
+
+def test_newest_first_table_keeps_its_newest_rows():
+    out = D._keep_recent("\n".join(["| Date | Open | Close | Volume |"] + _yahoo()), 3000)
+    assert len(out) <= 3000 and "Dec 24, 2026" in out and "Nov 20, 2026" in out
+    assert "older rows omitted" in out and "Apr 10, 2026" not in out
+
+
+def test_page_with_a_real_table_is_kept_despite_a_hidden_error_message():
+    assert not D._unusable("Oops, something went wrong\n" + "\n".join(_yahoo(60)))
+    assert D._unusable("Oops, something went wrong. Try again later. " * 20)
+
+
+@pytest.mark.parametrize("path", ["series/DGS10", "data/dgs10", "series/DGS10?cid=1"])
+def test_fred_series_come_from_its_csv_download(monkeypatch, path):
+    calls = []
+
+    def get(url, **kw):
+        calls.append((url, kw))
+        return Resp("observation_date,DGS10\n2026-12-23,5.03\n2026-12-24,5.04\n", ctype="application/csv")
+    monkeypatch.setattr(D.requests, "get", get)
+    text, how, shape = D._fetch_page(f"https://fred.stlouisfed.org/{path}")
+    assert how == "fred csv" and text.rstrip().endswith("5.04")
+    assert calls[0][1]["params"] == {"id": "DGS10"} and "Mozilla" not in calls[0][1]["headers"]["User-Agent"]
+
+
+def test_fred_falls_back_to_the_page(monkeypatch):
+    def get(url, **kw):
+        return Resp("", status=500) if "fredgraph" in url else Resp("word " * 200, ctype="text/plain")
+    monkeypatch.setattr(D.requests, "get", get)
+    assert D._fetch_page("https://fred.stlouisfed.org/series/DGS10")[1] == "jina"
