@@ -9,6 +9,11 @@ concurrency:
   group: forecast-paid
   cancel-in-progress: false   # never kill a run mid-question
 
+permissions:
+  contents: read
+  actions: read   # counts this month's Gemini questions
+  issues: write   # phone alerts (scripts/alerts.py)
+
 jobs:
   forecast_job:
     if: vars.LIVE == 'true'   # set in Settings > Secrets and variables > Actions > Variables
@@ -50,3 +55,21 @@ jobs:
           path: logs/
           if-no-files-found: ignore
           retention-days: 90
+      - name: Alert the owner's phone
+        id: alerts
+        if: always()
+        run: python3 scripts/alerts.py
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          JOB_STATUS: ${{ job.status }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENROUTER_MANAGEMENT_KEY: ${{ secrets.OPENROUTER_MANAGEMENT_KEY }}   # optional: lets it read the balance
+          GEMINI_CAP: ${{ vars.GEMINI_CAP }}   # the monthly spend cap set in AI Studio, in dollars
+      - name: Count this run's Gemini questions
+        if: always() && steps.alerts.outputs.gemini_questions > 0
+        uses: actions/upload-artifact@v4
+        with:
+          name: gemini-q-${{ steps.alerts.outputs.gemini_questions }}
+          path: gemini-questions.txt
+          retention-days: 35
+          overwrite: true

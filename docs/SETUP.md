@@ -43,6 +43,19 @@ Set `LIVE` to `true`, then start both tournament workflows once by hand. From th
 - **Logs.** Each run saves one JSON file per question as an artifact, kept for 90 days. On a public repository any signed-in GitHub user can download them.
 - **Queueing.** The paid workflows share one concurrency group, because they share the parser model's rate limit. GitHub keeps only one pending run per group, so a queued run can be replaced by a newer one. Its questions are picked up by the next run.
 
+### Phone alerts
+
+The live workflows end with `scripts/alerts.py`. It opens an issue assigned to the repository owner, and the GitHub app pushes it to their phone, when:
+
+- a question fails, or a run fails before reaching one
+- a forecast posts without one of its models, dossiers or planning steps
+- OpenRouter or Gemini is within $5 of stopping
+
+Each problem is reported once. Failures and low budgets close by themselves when fixed. On a public repository anyone can see the issues, so they never contain forecasts or balances. Run **Actions → Test phone alert** to check that they arrive.
+
+- **OpenRouter:** the check reads what is left on the key, so the key needs a limit. Raise it by the same amount whenever you add credits. To have the account balance checked too, add a management key as the secret `OPENROUTER_MANAGEMENT_KEY`.
+- **Gemini:** add the repository variable `GEMINI_CAP` with the monthly cap from AI Studio, such as `50`, and change it whenever you change the cap. Google doesn't share the spend, so it is estimated from the number of questions this month. Test Bot runs aren't counted.
+
 ### Backup trigger
 
 GitHub's scheduler sometimes drops runs. An outside scheduler such as [cron-job.org](https://cron-job.org) can start them too:
